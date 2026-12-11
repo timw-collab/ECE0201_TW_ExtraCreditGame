@@ -1,0 +1,1611 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bit's Logic Quest: an ECE 0201 tower climb</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #070B14; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; outline: none; }
+  canvas:focus-visible { box-shadow: 0 0 0 3px #8AB8FF; }
+  .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+</style>
+</head>
+<body>
+<h1 class="sr-only">Bit's Logic Quest, a tower-climbing platformer that teaches ECE 0201 concepts</h1>
+<canvas id="game" width="960" height="540" tabindex="0" aria-label="Game screen. Keyboard: arrows to move, Space to jump, 1 to 4 to hop to an answer, H to hop up, R to read aloud, Escape for the menu. Mouse: click menu items, answers, and platforms."></canvas>
+<div id="live" class="sr-only" aria-live="polite"></div>
+
+<script>
+/*ASSETS_START*/
+const ASSETS = {};
+/*ASSETS_END*/
+</script>
+
+<script>
+/*LOGIC_START*/
+/*LOGIC_END*/
+</script>
+
+<script>
+/* ==========================================================================
+   Bit's Logic Quest -- game engine (v2: tower climb)
+
+   Each stage is a tower. Bit climbs platform sections; every few floors a
+   checkpoint floor holds a question, and four answer platforms float above
+   it. Only the correct answer platform holds Bit; it is the only way up to
+   the next section. Wrong platforms crumble and drop Bit back onto the
+   checkpoint floor with an explanation.
+
+   Sections: setup, input (keyboard + mouse), audio (Web Audio music + SFX,
+   speech), drawing helpers, level generation, scenes, main loop.
+   Question content comes from QLOGIC (logic.js); this file only draws it.
+   ========================================================================== */
+"use strict";
+const W = 960, H = 540;
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const live = document.getElementById("live");
+const L = window.QLOGIC;
+
+function fit() {
+  const s = Math.min(window.innerWidth / W, window.innerHeight / H);
+  const dpr = window.devicePixelRatio || 1;
+  cv.style.width = Math.floor(W * s) + "px";
+  cv.style.height = Math.floor(H * s) + "px";
+  cv.width = Math.floor(W * s * dpr);
+  cv.height = Math.floor(H * s * dpr);
+  ctx.setTransform(cv.width / W, 0, 0, cv.height / H, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+}
+window.addEventListener("resize", fit);
+fit();
+cv.focus();
+
+// ---------- palette: text colors checked >= 4.5:1 against the dark panels ----------
+const C = {
+  panel: "rgba(10,16,30,0.93)", panelSolid: "#0A101E", ink: "#F2F5FB", soft: "#C3CCDD",
+  right: "#7BE39A", wrong: "#FF9B9B", focus: "#FFD166", line: "#33415C",
+  world: ["#5EE0C8", "#FFB454", "#E8C26A", "#8AB8FF"],
+};
+const UI = '"Trebuchet MS", "Segoe UI", "Helvetica Neue", Arial, sans-serif';
+const font = (px, weight = 400) => `${weight} ${px}px ${UI}`;
+
+const reduceMotionQuery = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)");
+const settings = {              // saved locally (see Save below); the game makes no network calls
+  calm: false, music: 0.5, sfx: 0.7, muted: false,
+  reduceMotion: !!(reduceMotionQuery && reduceMotionQuery.matches),
+};
+
+const IMG = {};
+for (const [k, v] of Object.entries(ASSETS)) {
+  if (v.startsWith("data:image")) { const im = new Image(); im.src = v; IMG[k] = im; }
+}
+const ready = (im) => im && im.complete && im.naturalWidth > 0;
+
+/* ======================= hats + save =======================
+   Hats are bought with coins in the shop. A hat image hat_<id> comes from
+   the ComfyUI pipeline; until it exists, a simple drawn placeholder is used. */
+const HATS = [
+  { id: "party", name: "Party hat", price: 10 },
+  { id: "hard", name: "Hard hat", price: 15 },
+  { id: "top", name: "Top hat", price: 20 },
+  { id: "propeller", name: "Propeller cap", price: 25 },
+  { id: "grad", name: "Grad cap", price: 35 },
+  { id: "wizard", name: "Wizard hat", price: 40 },
+  { id: "pirate", name: "Pirate hat", price: 45 },
+  { id: "crown", name: "Crown", price: 60 },
+];
+const wardrobe = { owned: [], wearing: null };
+// Progress is saved in the browser's local storage for this file only (no network).
+// Wrapped in try/catch: some browsers block storage for local files; then nothing saves.
+const SAVE_KEY = "bits-logic-quest-save-v1";
+const Save = {
+  best: 0,                                          // best endless floor
+  load() {
+    try {
+      const d = JSON.parse(localStorage.getItem(SAVE_KEY) || "null");
+      if (!d) return;
+      coins = d.coins | 0;
+      d.stars && d.stars.forEach((st, i) => progress[i] && (progress[i].stars = st));
+      wardrobe.owned = (d.owned || []).filter((id) => HATS.some((h) => h.id === id));
+      wardrobe.wearing = wardrobe.owned.includes(d.wearing) ? d.wearing : null;
+      Object.assign(settings, d.settings || {});
+      Save.best = d.best | 0;
+    } catch (e) {}
+  },
+  write() {
+    try {
+      localStorage.setItem(SAVE_KEY, JSON.stringify({ coins, stars: progress.map((p) => p.stars),
+        owned: wardrobe.owned, wearing: wardrobe.wearing, best: Save.best,
+        settings: { calm: settings.calm, music: settings.music, sfx: settings.sfx, muted: settings.muted, reduceMotion: settings.reduceMotion } }));
+    } catch (e) {}
+  },
+};
+window.addEventListener("beforeunload", () => Save.write());
+
+// Where a hat sits: measured once from the robot sprite (top of the head, centered).
+const headAnchor = { x: 0, y: -57 };
+function measureHead() {
+  const im = IMG.player_idle;
+  if (!ready(im)) return;
+  const c = document.createElement("canvas"); c.width = im.width; c.height = im.height;
+  const g = c.getContext("2d"); g.drawImage(im, 0, 0);
+  const d = g.getImageData(0, 0, im.width, im.height).data;
+  for (let y = 0; y < im.height; y++) {            // first row that is mostly head (skips antenna bumps)
+    let lo = -1, hi = -1, n = 0;
+    for (let x = 0; x < im.width; x++) if (d[(y * im.width + x) * 4 + 3] > 0) { if (lo < 0) lo = x; hi = x; n++; }
+    if (n > im.width * 0.4) { headAnchor.x = (lo + hi) / 2 - im.width / 2; headAnchor.y = y - im.height + 3; return; }
+  }
+}
+if (IMG.player_idle) IMG.player_idle.addEventListener("load", measureHead);
+
+/** Draw hat `id` with its brim's bottom-center at (x, y). */
+function drawHat(id, x, y, scale = 1) {
+  if (!id) return;
+  const im = IMG["hat_" + id];
+  ctx.save(); ctx.translate(x, y); ctx.scale(scale, scale);
+  if (ready(im)) { ctx.drawImage(im, -im.width / 2, -im.height); ctx.restore(); return; }
+  const f = (c) => (ctx.fillStyle = c);
+  const poly = (pts) => { ctx.beginPath(); pts.forEach(([px, py], i) => (i ? ctx.lineTo(px, py) : ctx.moveTo(px, py))); ctx.closePath(); ctx.fill(); };
+  ctx.lineWidth = 2; ctx.strokeStyle = "#140C24";
+  if (id === "party") { f("#FF5D73"); poly([[-14, 0], [14, 0], [0, -34]]); f("#FFD166"); poly([[-9, -11], [9, -11], [6, -18], [-6, -18]]); ctx.beginPath(); ctx.arc(0, -35, 5, 0, 7); ctx.fill(); }
+  if (id === "hard") { f("#FFC93C"); ctx.beginPath(); ctx.arc(0, -2, 17, Math.PI, 0); ctx.fill(); ctx.fillRect(-22, -4, 44, 5); f("#E0A800"); ctx.fillRect(-3, -19, 6, 15); }
+  if (id === "top") { f("#1C1C24"); ctx.fillRect(-21, -5, 42, 6); ctx.fillRect(-13, -34, 26, 30); f("#D63A4A"); ctx.fillRect(-13, -12, 26, 6); }
+  if (id === "propeller") { f("#3D7BFF"); ctx.beginPath(); ctx.arc(0, 0, 17, Math.PI, 0); ctx.fill(); f("#FF5D73"); ctx.beginPath(); ctx.arc(0, 0, 17, Math.PI, Math.PI * 1.5); ctx.lineTo(0, 0); ctx.fill(); f("#444"); ctx.fillRect(-1.5, -24, 3, 8); f("#FFD166"); ctx.fillRect(-16, -27, 32, 4); }
+  if (id === "grad") { f("#1C1C24"); ctx.fillRect(-12, -10, 24, 10); poly([[-24, -14], [0, -22], [24, -14], [0, -6]]); f("#FFD166"); ctx.fillRect(14, -14, 2, 14); ctx.fillRect(12, 0, 6, 4); }
+  if (id === "wizard") { f("#3E4FD8"); poly([[-20, 0], [20, 0], [6, -26], [16, -40], [-2, -30]]); f("#FFE066"); [[-6, -8], [5, -16], [-1, -22]].forEach(([sx, sy]) => { ctx.beginPath(); ctx.arc(sx, sy, 2.4, 0, 7); ctx.fill(); }); }
+  if (id === "pirate") { f("#1C1C24"); poly([[-24, 0], [24, 0], [16, -16], [0, -24], [-16, -16]]); f("#F2F5FB"); ctx.beginPath(); ctx.arc(0, -11, 4, 0, 7); ctx.fill(); ctx.fillRect(-6, -6, 12, 2); }
+  if (id === "crown") { f("#F2C14E"); poly([[-18, 0], [18, 0], [18, -20], [9, -10], [0, -24], [-9, -10], [-18, -20]]); f("#E64A5B"); ctx.beginPath(); ctx.arc(0, -7, 3, 0, 7); ctx.fill(); f("#4A8DFF"); ctx.beginPath(); ctx.arc(-10, -5, 2.5, 0, 7); ctx.arc(10, -5, 2.5, 0, 7); ctx.fill(); }
+  ctx.restore();
+}
+
+/* ======================= input: keyboard ======================= */
+const held = new Set();
+let pressedQueue = [];
+window.addEventListener("keydown", (e) => {
+  const k = e.key;
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " ", "Tab"].includes(k)) e.preventDefault();
+  if (!e.repeat) pressedQueue.push(k);
+  held.add(k.toLowerCase());
+  Sound.unlock();
+});
+window.addEventListener("keyup", (e) => held.delete(e.key.toLowerCase()));
+window.addEventListener("blur", () => held.clear());
+const isHeld = (...keys) => keys.some((k) => held.has(k.toLowerCase()));
+
+/* ======================= input: mouse =======================
+   Every frame, drawing code registers clickable regions with hit().
+   Mouse move highlights the region under the pointer; a click runs it. */
+let hits = [];
+const mouse = { x: -1, y: -1 };
+function hit(x, y, w, h, onClick, onHover) { hits.push({ x, y, w, h, onClick, onHover }); }
+function hitAt(px, py) {
+  for (let i = hits.length - 1; i >= 0; i--) {
+    const r = hits[i];
+    if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) return r;
+  }
+  return null;
+}
+function toCanvas(e) {
+  const b = cv.getBoundingClientRect();
+  return { x: ((e.clientX - b.left) / b.width) * W, y: ((e.clientY - b.top) / b.height) * H };
+}
+cv.addEventListener("mousemove", (e) => {
+  const p = toCanvas(e); mouse.x = p.x; mouse.y = p.y;
+  const r = hitAt(p.x, p.y);
+  cv.style.cursor = r ? "pointer" : "default";
+  if (r && r.onHover) r.onHover();
+});
+cv.addEventListener("pointerdown", (e) => {
+  Sound.unlock();
+  cv.focus();
+  const p = toCanvas(e);
+  const r = hitAt(p.x, p.y);
+  if (r && r.onClick) { r.onClick(); Sound.tick(); }
+});
+
+/* ======================= sound =======================
+   Music uses the Web Audio API: the context is unlocked once by the first
+   click or key press, and after that any track can start at any time
+   (HTML <audio> elements get blocked by Firefox/Safari autoplay rules when a
+   track changes outside a click). Tracks loop gaplessly via buffer.loop. */
+const Sound = {
+  ac: null, master: null, buffers: {}, loading: {}, cur: null, want: null, node: null,
+  unlock() {
+    if (!this.ac) {
+      try {
+        this.ac = new (window.AudioContext || window.webkitAudioContext)();
+        this.master = this.ac.createGain(); this.master.connect(this.ac.destination);
+      } catch (e) { return; }
+    }
+    if (this.ac.state === "suspended") this.ac.resume();
+    if (this.want && this.cur !== this.want) this.music(this.want);
+  },
+  decode(name) {
+    if (this.buffers[name]) return Promise.resolve(this.buffers[name]);
+    if (this.loading[name]) return this.loading[name];
+    const b64 = ASSETS[name].split(",")[1];
+    const bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return (this.loading[name] = new Promise((res, rej) =>
+      this.ac.decodeAudioData(bytes.buffer, (buf) => res((this.buffers[name] = buf)), rej)));
+  },
+  music(name) {
+    this.want = name;
+    if (!this.ac || this.ac.state !== "running" && this.ac.state !== "suspended") return;
+    if (this.cur === name || !ASSETS[name]) return;
+    this.cur = name;
+    this.decode(name).then((buf) => {
+      if (this.cur !== name) return;
+      const t = this.ac.currentTime;
+      if (this.node) {                              // fade out the old track
+        const old = this.node;
+        old.g.gain.setValueAtTime(old.g.gain.value, t);
+        old.g.gain.linearRampToValueAtTime(0, t + 0.8);
+        old.src.stop(t + 0.85);
+      }
+      const src = this.ac.createBufferSource(), g = this.ac.createGain();
+      src.buffer = buf; src.loop = true;
+      g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(1, t + 0.8);
+      src.connect(g).connect(this.master); src.start();
+      this.node = { src, g };
+    }).catch(() => {});
+  },
+  update() { if (this.master) this.master.gain.value = settings.muted ? 0 : settings.music; },
+  beep(notes, type = "square", dur = 0.08, gain = 0.15) {
+    if (!this.ac || settings.muted || this.ac.state !== "running") return;
+    const t0 = this.ac.currentTime;
+    notes.forEach((f, i) => {
+      const o = this.ac.createOscillator(), g = this.ac.createGain();
+      o.type = type; o.frequency.value = f;
+      const t = t0 + i * dur;
+      g.gain.setValueAtTime(gain * settings.sfx, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur * 1.6);
+      o.connect(g).connect(this.ac.destination); o.start(t); o.stop(t + dur * 1.7);
+    });
+  },
+  jump() { this.beep([520, 780], "square", 0.05, 0.07); },
+  right() { this.beep([660, 880, 1175], "triangle", 0.09, 0.18); },
+  wrong() { this.beep([220, 150], "sawtooth", 0.12, 0.12); },
+  coin() { this.beep([1320, 1760], "square", 0.04, 0.06); },
+  bump() { this.beep([180, 120], "square", 0.06, 0.1); },
+  tick() { this.beep([880], "square", 0.03, 0.04); },
+};
+
+// Read aloud with the browser's built-in voice (works offline with OS voices).
+function spoken(s) {
+  return s.replace(/~(\w)/g, "not $1 ").replace(/Σm/g, "sum of minterms").replace(/Σd/g, "plus don't cares")
+    .replace(/→/g, ", then ").replace(/⊕/g, " X O R ").replace(/2ⁿ/g, "2 to the n").replace(/–/g, " to ");
+}
+function speak(textStr) {
+  const t = spoken(textStr);
+  live.textContent = ""; setTimeout(() => (live.textContent = t), 30);  // screen readers
+  if (!("speechSynthesis" in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(t);
+  const v = speechSynthesis.getVoices().find((x) => x.localService && /^en/i.test(x.lang));
+  if (v) u.voice = v;
+  u.rate = 1;
+  speechSynthesis.speak(u);
+}
+const say = (t) => { live.textContent = ""; setTimeout(() => (live.textContent = spoken(t)), 30); };
+
+/* ======================= drawing helpers ======================= */
+// Rich text: "~A" draws A with an overbar (lecture notation). Bars are inset
+// so adjacent complements (~A~B) stay separate and never read as NOT(AB).
+const richWidth = (s) => ctx.measureText(s.replace(/~/g, "")).width;
+function drawRich(str, x, y) {
+  let cx = x;
+  const m = ctx.measureText("M");
+  const barY = y - (m.actualBoundingBoxAscent || 12) - 2.5;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === "~" && i + 1 < str.length) {
+      const ch = str[++i], w = ctx.measureText(ch).width;
+      ctx.fillText(ch, cx, y); ctx.fillRect(cx + 1.5, barY, w - 3, 1.6); cx += w;
+    } else {
+      let j = i; while (j < str.length && str[j] !== "~") j++;
+      const run = str.slice(i, j); ctx.fillText(run, cx, y); cx += ctx.measureText(run).width; i = j - 1;
+    }
+  }
+  return cx - x;
+}
+function wrapRich(str, maxW) {
+  const lines = []; let cur = "";
+  for (const w of str.split(" ")) {
+    const t = cur ? cur + " " + w : w;
+    if (richWidth(t) > maxW && cur) { lines.push(cur); cur = w; } else cur = t;
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+function panel(x, y, w, h, color = C.panel, border = C.line) {
+  ctx.fillStyle = color; roundRect(x, y, w, h, 10); ctx.fill();
+  ctx.strokeStyle = border; ctx.lineWidth = 1.5; roundRect(x, y, w, h, 10); ctx.stroke();
+}
+function text(str, x, y, px = 18, color = C.ink, align = "left", weight = 400) {
+  ctx.font = font(px, weight); ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = "alphabetic";
+  ctx.fillText(str, x, y); ctx.textAlign = "left";
+}
+// A menu row / button: draws, highlights when selected, registers a click region.
+function button(label, x, y, w, h, selected, onClick, onHover, px = 19, align = "center") {
+  if (selected) {
+    ctx.fillStyle = "rgba(255,209,102,0.14)"; roundRect(x, y, w, h, 8); ctx.fill();
+    ctx.strokeStyle = C.focus; ctx.lineWidth = 2; roundRect(x, y, w, h, 8); ctx.stroke();
+  }
+  const tx = align === "center" ? x + w / 2 : x + 16;
+  text(label, tx, y + h / 2 + px * 0.36, px, selected ? C.focus : C.ink, align, selected ? 700 : 400);
+  hit(x, y, w, h, onClick, onHover);
+}
+function shape(i, x, y, r, color) {
+  ctx.fillStyle = color; ctx.beginPath();
+  if (i === 0) { ctx.moveTo(x, y - r); ctx.lineTo(x + r, y + r * 0.8); ctx.lineTo(x - r, y + r * 0.8); }
+  else if (i === 1) ctx.arc(x, y, r, 0, Math.PI * 2);
+  else if (i === 2) ctx.rect(x - r * 0.85, y - r * 0.85, r * 1.7, r * 1.7);
+  else { ctx.moveTo(x, y - r); ctx.lineTo(x + r, y); ctx.lineTo(x, y + r); ctx.lineTo(x - r, y); }
+  ctx.closePath(); ctx.fill();
+}
+const SHAPE_NAMES = ["triangle", "circle", "square", "diamond"];
+const MARK_COLORS = ["#FFD166", "#8AB8FF", "#F7A8D8", "#9BE7B0"];
+
+/* ======================= scenes =======================
+   A scene is an object with key(k), update(dt), draw(). go() switches. */
+const progress = L.WORLDS.map(() => ({ stars: [0, 0, 0] }));
+let coins = 0;
+let scene = null;
+function go(next) { scene = next; if (scene.enter) scene.enter(); }
+
+// Generic vertical menu used by title, pause, results.
+function menu(items, x, y, w, rowH, self, px = 21) {
+  items.forEach((it, i) => button(it.label, x, y + i * rowH, w, rowH - 8, self.sel === i,
+    () => { self.sel = i; it.act(); }, () => { self.sel = i; }, px));
+}
+function menuKeys(k, items, self) {
+  if (k === "ArrowDown") { self.sel = (self.sel + 1) % items.length; Sound.tick(); say(items[self.sel].label); }
+  if (k === "ArrowUp") { self.sel = (self.sel + items.length - 1) % items.length; Sound.tick(); say(items[self.sel].label); }
+  if (k === "Enter" || k === " ") items[self.sel].act();
+}
+
+/* ---------- title ---------- */
+const Title = {
+  sel: 0, t: 0,
+  items: [
+    { label: "Play", act: () => go(MapScene) },
+    { label: "Endless climb", act: () => go(makeEndless()) },
+    { label: "Hat shop", act: () => go(makeShop(Title)) },
+    { label: "How to play", act: () => go(makeInfo(HELP, Title)) },
+    { label: "Settings", act: () => go(makeSettings(Title)) },
+    { label: "Credits", act: () => go(makeInfo(CREDITS, Title)) },
+  ],
+  enter() { Sound.music("music_title"); say("Bit's Logic Quest. Up and down arrows or the mouse to choose."); },
+  key(k) { menuKeys(k, this.items, this); },
+  update(dt) { this.t += dt; },
+  draw() {
+    drawCover("bg_title");
+    ctx.fillStyle = "rgba(5,9,18,0.45)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "rgba(5,9,18,0.55)"; ctx.fillRect(0, 96, W, 110);
+    const bob = settings.reduceMotion ? 0 : Math.sin(this.t * 2.2) * 3;
+    text("Bit's Logic Quest", W / 2, 158, 64, C.ink, "center", 700);
+    text("Climb four towers of ECE 0201 by landing on the right answers.", W / 2, 192, 20, C.soft, "center");
+    if (ready(IMG.player_idle)) {
+      ctx.drawImage(IMG.player_idle, W / 2 + 196, 42 + bob);
+      drawHat(wardrobe.wearing, W / 2 + 196 + IMG.player_idle.width / 2 + headAnchor.x, 42 + bob + IMG.player_idle.height + headAnchor.y);
+    }
+    panel(W / 2 - 150, 220, 300, 20 + this.items.length * 44);
+    menu(this.items, W / 2 - 134, 230, 268, 44, this, 20);
+    text("↑ ↓ or mouse to choose    Enter or click to select    M mute", W / 2, 520, 15, C.soft, "center");
+  },
+};
+function drawCover(key) {
+  const im = IMG[key];
+  if (ready(im)) {
+    const s = Math.max(W / im.width, H / im.height);
+    ctx.drawImage(im, (W - im.width * s) / 2, (H - im.height * s) / 2, im.width * s, im.height * s);
+  } else { ctx.fillStyle = "#1B2540"; ctx.fillRect(0, 0, W, H); }
+}
+
+/* ---------- world map ---------- */
+const MapScene = {
+  sel: 0, stageSel: 0,
+  enter() { Sound.music("music_title"); this.announce(); },
+  announce() {
+    const w = L.WORLDS[this.sel];
+    say(`World ${w.id}, ${w.name}: ${w.topic}. Stage ${this.stageSel + 1}, ${w.stages[this.stageSel].name}.`);
+  },
+  key(k) {
+    if (k === "ArrowRight") { this.sel = (this.sel + 1) % 4; this.stageSel = 0; Sound.tick(); this.announce(); }
+    if (k === "ArrowLeft") { this.sel = (this.sel + 3) % 4; this.stageSel = 0; Sound.tick(); this.announce(); }
+    if (k === "ArrowDown") { this.stageSel = (this.stageSel + 1) % 3; Sound.tick(); this.announce(); }
+    if (k === "ArrowUp") { this.stageSel = (this.stageSel + 2) % 3; Sound.tick(); this.announce(); }
+    if (k === "Enter" || k === " ") go(makeStage(this.sel, this.stageSel));
+    if (k === "Escape") go(Title);
+  },
+  update() {},
+  draw() {
+    drawCover("bg_title");
+    ctx.fillStyle = "rgba(5,9,18,0.6)"; ctx.fillRect(0, 0, W, H);
+    text("Choose a tower", 40, 62, 34, C.ink, "left", 700);
+    const ct = `${coins} Gavin coins`;
+    text(ct, W - 170, 62, 20, C.soft, "right");
+    ctx.font = font(20);
+    if (ready(IMG.coin_big)) ctx.drawImage(IMG.coin_big, W - 170 - ctx.measureText(ct).width - 42, 38, 34, 34);
+    button("Hat shop", W - 156, 38, 116, 34, false, () => go(makeShop(MapScene)), null, 16);
+    button("Endless ▶", 300, 38, 120, 34, false, () => go(makeEndless()), null, 16);
+    L.WORLDS.forEach((w, i) => {
+      const x = 40 + i * 225, y = 92, on = i === this.sel;
+      panel(x, y, 205, 360, C.panel, on ? C.world[i] : C.line);
+      if (on) { ctx.strokeStyle = C.world[i]; ctx.lineWidth = 3; roundRect(x, y, 205, 360, 10); ctx.stroke(); }
+      hit(x, y, 205, 260, () => { this.sel = i; this.stageSel = 0; this.announce(); });
+      const im = IMG["bg_w" + w.id];
+      if (ready(im)) ctx.drawImage(im, 300, 60, 420, 300, x + 8, y + 8, 189, 130);
+      text(`World ${w.id}`, x + 14, y + 164, 15, C.world[i], "left", 700);
+      text(w.name, x + 14, y + 188, 21, C.ink, "left", 700);
+      ctx.font = font(15); ctx.fillStyle = C.soft;
+      wrapRich(w.topic, 180).forEach((ln, j) => ctx.fillText(ln, x + 14, y + 210 + j * 18));
+      text(w.lectures, x + 14, y + 248, 14, C.soft);
+      w.stages.forEach((st, s) => {
+        const sy = y + 276 + s * 26, sOn = on && s === this.stageSel;
+        if (sOn) { ctx.fillStyle = "rgba(255,209,102,0.16)"; ctx.fillRect(x + 8, sy - 17, 189, 23); }
+        const stars = progress[i].stars[s];
+        text(`${s + 1}. ${"★".repeat(stars)}${"☆".repeat(3 - stars)}`, x + 14, sy, 15, sOn ? C.focus : C.ink, "left", sOn ? 700 : 400);
+        ctx.font = font(13); ctx.fillStyle = sOn ? C.focus : C.soft;
+        let nm = st.name;
+        while (ctx.measureText(nm).width > 108 && nm.length > 4) nm = nm.slice(0, -2);
+        if (nm !== st.name) nm += "…";
+        ctx.fillText(nm, x + 84, sy);
+        // click a stage row: first click selects, clicking the selected row starts it
+        hit(x + 8, sy - 18, 189, 25, () => {
+          if (on && this.stageSel === s) go(makeStage(i, s));
+          else { this.sel = i; this.stageSel = s; this.announce(); }
+        });
+      });
+    });
+    const w = L.WORLDS[this.sel];
+    panel(40, 466, 880, 46);
+    text(`Stage ${this.stageSel + 1}: ${w.stages[this.stageSel].name}`, 58, 496, 18, C.ink, "left", 700);
+    button("Climb ▶", 740, 472, 120, 34, true, () => go(makeStage(this.sel, this.stageSel)), null, 17);
+    button("Back", 868, 472, 46, 34, false, () => go(Title), null, 14);
+    text("← → tower   ↑ ↓ stage   Enter climb", 726, 496, 14, C.soft, "right");
+  },
+};
+
+/* ======================= tower level ======================= */
+// Physics tuned so the generator's reach limits hold with margin.
+const G = 1900, JUMP_V = 760, MAX_RUN = 280, ACC_G = 2600, ACC_A = 1800, FRICTION = 3200;
+const JUMP_H = (JUMP_V * JUMP_V) / (2 * G);      // ~152 px max jump height
+const WALL_L = 44, WALL_R = W - 44;
+const ANS_X = [262, 392, 522, 652], ANS_W = 104;
+const GATE_SCREEN_Y = 470;
+const FIFTY_COST = 5;                              // Gavin coins for a 50/50                         // where a question floor sits on screen
+const STEP_MIN = 92, STEP_MAX = 106;               // vertical gap between climb platforms
+
+/** Build a tower for one stage. y grows downward; the tower rises into negative y. */
+/** Add one segment on top of tower T: a climb section, a checkpoint floor with
+    question k, the answer row above it, and the next floor (only reachable
+    from the correct answer). si = difficulty (0-2), wi = world theme. */
+function addSegment(T, rng, si, wi) {
+  const k = T.gates.length;
+  const add = (p) => (T.plats.push(p), p);
+  // climb section: zig-zag platforms, each reachable from the one below
+  const n = 3 + si;
+  let y = T.base, cx = rng.int(300, 660), pw = WALL_R - WALL_L, pAmp = 0;
+  for (let j = 0; j < n; j++) {
+    y -= rng.int(STEP_MIN, STEP_MAX);
+    const w = rng.int(si === 2 ? 104 : 118, si === 0 ? 170 : 150);
+    const moving = si >= 1 && j > 0 && rng.next() < 0.3;
+    const amp = moving ? 46 : 0;
+    let dir = rng.bit() ? 1 : -1, dx = rng.int(120, 210);
+    let nx = cx + dir * dx;
+    if (nx - w / 2 - amp < WALL_L + 10 || nx + w / 2 + amp > WALL_R - 10) nx = cx - dir * dx;
+    nx = Math.max(WALL_L + 10 + amp + w / 2, Math.min(WALL_R - 10 - amp - w / 2, nx));
+    // Edge-to-edge gap limit, so every jump is makeable (verify_towers.py checks it with
+    // the real physics). Moving platforms can drift apart by their amplitudes, so the
+    // static gap shrinks by amp + previous amp to keep the worst case <= 70 px.
+    const gapMax = 70 - amp - pAmp;
+    const gap = Math.abs(nx - cx) - (w + pw) / 2;
+    if (gap > gapMax) nx = cx + Math.sign(nx - cx || 1) * ((w + pw) / 2 + gapMax);
+    const p = add({ kind: "step", x: nx - w / 2, w, y, moving, ox: nx - w / 2, amp,
+                    phase: rng.next() * 6.28, speed: 1.1 + rng.next() * 0.5, dx: 0, wi });
+    if (rng.next() < 0.55) T.coins.push({ x: nx, y: y - 42, got: false, plat: p });
+    if (si >= 1 && !moving && j > 0 && w >= 120 && rng.next() < 0.35) {
+      T.sparks.push({ plat: p, x: p.x + w / 2, dir: rng.bit() ? 1 : -1, speed: 55 + si * 15 });
+    }
+    cx = nx; pw = w; pAmp = amp;
+  }
+  const gateY = y - rng.int(STEP_MIN, STEP_MAX);
+  const gate = add({ kind: "floor", x: WALL_L, w: WALL_R - WALL_L, y: gateY, gate: k, wi });
+  const ansY = gateY - 112;
+  const answers = ANS_X.map((x, i) => add({ kind: "answer", x, w: ANS_W, y: ansY, i, k, state: "idle", t: 0, dy: 0, wi }));
+  const postY = gateY - 228;                      // unreachable from the gate floor (> jump height)
+  const post = add({ kind: "floor", x: WALL_L, w: WALL_R - WALL_L, y: postY, post: k, wi });
+  T.gates.push({ gate, answers, post, y: gateY, wi, si });
+  T.base = postY; T.topY = postY;
+  T.flag = { x: WALL_R - 90, y: postY };
+}
+function makeTower(rng, si, wi) {
+  const T = { plats: [], coins: [], sparks: [], gates: [], base: 0, topY: 0, flag: null };
+  T.plats.push({ kind: "floor", x: WALL_L, w: WALL_R - WALL_L, y: 0, wi });   // ground
+  for (let k = 0; k < L.QUESTIONS_PER_STAGE; k++) addSegment(T, rng, si, wi);
+  return T;
+}
+
+// Endless climb: floor k's world is random (never the same twice in a row) and
+// difficulty ramps: floors 1-3 use stage-1 questions, 4-8 stage 2, then stage 3.
+const ENDLESS_FIFTY_FREE = 0;
+function endlessPlan(k, prevWi, rng) {
+  const si = k < 3 ? 0 : k < 8 ? 1 : 2;
+  let wi = rng.int(0, 3);
+  if (wi === prevWi) wi = (wi + 1 + rng.int(0, 2)) % 4;
+  return { wi, si };
+}
+function makeEndless() { return makeStage(0, 0, { endless: true }); }
+
+function makeStage(wi, si, opts = {}) {
+  const endless = !!opts.endless;
+  const rng = L.makeRng((Date.now() ^ (wi * 7919 + si * 104729)) >>> 0);
+  let tower, questions;
+  if (endless) {
+    tower = { plats: [{ kind: "floor", x: WALL_L, w: WALL_R - WALL_L, y: 0 }], coins: [], sparks: [], gates: [], base: 0, topY: 0, flag: null };
+    questions = [];
+  } else {
+    tower = makeTower(rng, si, wi);
+    questions = [...Array(L.QUESTIONS_PER_STAGE)].map((_, i) => L.makeQuestion(wi, si, i, rng));
+  }
+  // endless: build floors ahead of the player, each with its own world and question
+  const grow = () => {
+    while (tower.gates.length < S.qk + 2) {
+      const k = tower.gates.length;
+      const plan = endlessPlan(k, k ? tower.gates[k - 1].wi : -1, rng);
+      addSegment(tower, rng, plan.si, plan.wi);
+      questions.push(L.makeQuestion(plan.wi, plan.si, k, rng));
+    }
+  };
+  const S = {
+    wi, si, world: L.WORLDS[wi], tower, questions, endless, usedFifty: false,
+    qk: 0,                  // index of the next unsolved question
+    active: false,          // question panel open (Bit reached the checkpoint floor)
+    hearts: 3, mistakes: 0, earned: 0, tries: 0,
+    p: null, walkTo: null, camY: 0, t: 0, phase: "play", fb: null, pendingWrong: null, shake: 0, hint: "",
+    enter() {
+      if (endless) { grow(); this.setTheme(); }
+      Sound.music("music_w" + this.world.id);
+      this.p = { x: 120, y: 0, vx: 0, vy: 0, onGround: true, ground: tower.plats[0], coyote: 0, buffer: 0,
+                 face: 1, squash: 0, stun: 0, hop: null, jumpHeld: false, cut: false };
+      this.camY = -GATE_SCREEN_Y;
+      say(endless ? "Endless climb. Every floor is a question from a random tower. How high can you go?"
+                  : `${this.world.name}, stage ${si + 1}. Climb to the first question.`);
+    },
+    // endless: the theme (background, colors, music) follows the next unsolved floor
+    setTheme() {
+      const g = tower.gates[Math.min(this.qk, tower.gates.length - 1)];
+      this.wi = g.wi; this.si = g.si; this.world = L.WORLDS[g.wi];
+      Sound.music("music_w" + this.world.id);
+    },
+    // 50/50: spend Gavin coins to remove two wrong answers (once per question)
+    fifty() {
+      const ans = tower.gates[this.qk].answers;
+      const left = ans.filter((a) => a.state !== "gone" && a.i !== this.q.correct);
+      if (!this.active || this.phase !== "play") return;
+      if (this.usedFifty) { this.hint = "50/50 already used on this question."; return; }
+      if (left.length < 2) { this.hint = "Only two answers left: 50/50 wouldn't help."; return; }
+      if (coins < FIFTY_COST) { this.hint = `50/50 costs ${FIFTY_COST} Gavin coins: you need ${FIFTY_COST - coins} more.`; Sound.bump(); return; }
+      coins -= FIFTY_COST; this.usedFifty = true; Save.write();
+      const drop = left.sort(() => Math.random() - 0.5).slice(0, left.length - 1); // keep 1 wrong + the right one
+      drop.forEach((a) => { a.state = "gone"; a.cut = true; });
+      this.hint = "";
+      Sound.coin();
+      say(`50/50 used. Removed ${drop.map((a) => L.LETTERS[a.i]).join(" and ")}.`);
+    },
+    get q() { return this.questions[this.qk]; },
+    // ---------- input ----------
+    key(k) {
+      if (this.phase === "feedback") {
+        if (!this.fb.ok && (k === "Enter" || k === " " || k.toLowerCase() === "w")) { this.openWalk(); return; }
+        if (!this.fb.ok && (k.toLowerCase() === "t" || k === "Escape")) { this.closeFeedback(); return; }
+        if (this.fb.ok && (k === "Enter" || k === " ")) this.closeFeedback();
+        return;
+      }
+      if (k === "Escape") { go(makePause(this)); return; }
+      if (k.toLowerCase() === "r") { this.readAloud(); return; }
+      if (this.phase !== "play") return;
+      const n = "1234".indexOf(k);
+      if (n >= 0 && this.active) this.tryHop(tower.gates[this.qk].answers[n]);
+      if (k.toLowerCase() === "f" && this.active) this.fifty();
+      if (k.toLowerCase() === "h") this.hopUp();
+      if (k === " " || k === "ArrowUp" || k.toLowerCase() === "w") this.p.buffer = 0.12;
+    },
+    openWalk() { go(makeWalk(this)); },
+    readAloud() {
+      if (this.active) {
+        const q = this.q;
+        speak(q.prompt.join(" ") + ". " + q.options.map((o, i) => `${L.LETTERS[i]}: ${o.text}`).join(". "));
+      } else speak(endless ? `Climb to floor ${this.qk + 1}.` : `Climb to question ${this.qk + 1} of ${L.QUESTIONS_PER_STAGE}.`);
+    },
+    // ---------- assisted hops (mouse clicks, keys 1-4, H) ----------
+    reachable(pl) {
+      const p = this.p;
+      if (!p.onGround || p.hop) return false;
+      const up = p.y - pl.y;                                  // positive = platform is higher
+      const px = Math.max(pl.x, Math.min(pl.x + pl.w, p.x)); // nearest point on the platform
+      return up <= JUMP_H - 18 && up > -400 && Math.abs(px - p.x) <= 300;
+    },
+    tryHop(pl) {
+      if (!pl || pl.state === "gone" || pl.state === "crumble") return;
+      if (!this.reachable(pl)) {
+        // too far sideways: walk toward it first (stops at ledge edges), then hop
+        const up = this.p.y - pl.y;
+        if (up <= JUMP_H - 18 && this.p.onGround) { this.walkTo = pl; this.hint = ""; }
+        else this.hint = "Too far to hop from here. Get closer first.";
+        return;
+      }
+      this.walkTo = null;
+      const p = this.p;
+      const tx = Math.max(pl.x + 18, Math.min(pl.x + pl.w - 18, p.x + (pl.x + pl.w / 2 - p.x) * 0.9));
+      p.hop = { pl, t: 0, dur: 0.55, x0: p.x, y0: p.y, x1: tx, top: Math.min(p.y, pl.y) - 70 };
+      p.onGround = false; p.ground = null; Sound.jump();
+    },
+    hopUp() {
+      // nearest platform above that is reachable; answer platforms need a choice
+      const p = this.p;
+      const g = p.ground;
+      const sideGap = (pl) => g ? Math.max(0, pl.x - (g.x + g.w), g.x - (pl.x + pl.w)) : 999; // gap from this ledge
+      const cands = tower.plats.filter((pl) => pl.kind !== "answer" && pl.y < p.y - 20 && p.y - pl.y <= JUMP_H - 18
+        && pl.state !== "gone" && sideGap(pl) <= 280)
+        .sort((a, b) => b.y - a.y || Math.abs(a.x + a.w / 2 - p.x) - Math.abs(b.x + b.w / 2 - p.x));
+      if (cands.length) this.tryHop(cands[0]);
+      else this.hint = this.active ? "Choose an answer: press 1–4 or click it." : "Nothing in reach above. Move closer.";
+    },
+    // ---------- simulation ----------
+    update(dt) {
+      this.t += dt;
+      this.shake = Math.max(0, this.shake - dt);
+      const p = this.p;
+      p.squash = Math.max(0, p.squash - dt * 4);
+      p.stun = Math.max(0, p.stun - dt);
+      for (const pl of tower.plats) {                       // moving platforms
+        if (pl.moving) { const nx = pl.ox + Math.sin(this.t * pl.speed + pl.phase) * pl.amp; pl.dx = nx - pl.x; pl.x = nx; }
+        if (pl.kind === "answer" && pl.state === "crumble") { pl.t += dt; pl.dy += 600 * dt * (1 + pl.t * 3); }
+      }
+      for (const s of tower.sparks) {                       // sparks patrol their platform
+        s.x += s.dir * s.speed * dt;
+        if (s.x < s.plat.x + 12) { s.x = s.plat.x + 12; s.dir = 1; }
+        if (s.x > s.plat.x + s.plat.w - 12) { s.x = s.plat.x + s.plat.w - 12; s.dir = -1; }
+      }
+      this.updateCamera(dt);
+      if (this.phase === "feedback" || this.phase === "settle") return;
+      if (p.hop) { this.updateHop(dt); return; }
+
+      // horizontal: accelerate toward the held direction
+      let dir = p.stun > 0 ? 0 : (isHeld("arrowright", "d") ? 1 : 0) - (isHeld("arrowleft", "a") ? 1 : 0);
+      if (dir) this.walkTo = null;                          // manual input cancels assisted walking
+      if (this.walkTo && p.onGround) {
+        const t = this.walkTo;
+        if (this.reachable(t)) { this.tryHop(t); return; }
+        const goal = Math.max(t.x + 20, Math.min(t.x + t.w - 20, p.x)), d = Math.sign(goal - p.x);
+        const g = p.ground, atEdge = g && (d > 0 ? p.x >= g.x + g.w - 12 : p.x <= g.x + 12);
+        if (atEdge || !d) { this.walkTo = null; this.hint = "Can't reach that from here."; }
+        else dir = d;
+      }
+      const acc = p.onGround ? ACC_G : ACC_A;
+      if (dir) { p.vx += dir * acc * dt; p.face = dir; }
+      else if (p.onGround) { const f = FRICTION * dt; p.vx = Math.abs(p.vx) <= f ? 0 : p.vx - Math.sign(p.vx) * f; }
+      p.vx = Math.max(-MAX_RUN, Math.min(MAX_RUN, p.vx));
+      if (p.onGround && p.ground && p.ground.moving) p.x += p.ground.dx;   // ride moving platforms
+      p.x += p.vx * dt;
+      if (p.x < WALL_L + 16) { p.x = WALL_L + 16; p.vx = 0; }
+      if (p.x > WALL_R - 16) { p.x = WALL_R - 16; p.vx = 0; }
+
+      // jump: buffered press + coyote time; releasing early cuts the jump
+      p.coyote = p.onGround ? 0.1 : Math.max(0, p.coyote - dt);
+      p.buffer = Math.max(0, p.buffer - dt);
+      const jh = isHeld(" ", "arrowup", "w");
+      if (p.buffer > 0 && p.coyote > 0 && p.stun <= 0) {
+        p.vy = -JUMP_V; p.onGround = false; p.ground = null; p.coyote = 0; p.buffer = 0; p.cut = false; Sound.jump();
+      }
+      if (!jh && p.vy < -260 && !p.cut) { p.vy *= 0.5; p.cut = true; }
+
+      // vertical: one-way platforms (land only when falling onto the top)
+      const prevY = p.y;
+      p.vy = Math.min(1100, p.vy + G * dt);
+      p.y += p.vy * dt;
+      if (p.onGround && p.ground && !this.over(p.ground)) { p.onGround = false; p.ground = null; } // walked off
+      if (p.onGround && p.ground) { p.y = p.ground.y; p.vy = 0; }
+      else if (p.vy >= 0) {
+        let best = null;
+        for (const pl of tower.plats) {
+          if (pl.state === "gone" || pl.state === "crumble") continue;
+          if (this.over(pl) && prevY <= pl.y + 0.5 && p.y >= pl.y && (!best || pl.y < best.y)) best = pl;
+        }
+        if (best) this.landOn(best, prevY);
+      }
+      this.collect();
+    },
+    over(pl) { return this.p.x > pl.x - 10 && this.p.x < pl.x + pl.w + 10; },
+    updateHop(dt) {
+      const p = this.p, h = p.hop;
+      h.t += dt;
+      const u = Math.min(1, h.t / h.dur);
+      p.x = h.x0 + (h.x1 - h.x0) * u;
+      // quadratic Bezier through a peak above both ends
+      const y1 = h.pl.y;
+      p.y = (1 - u) * (1 - u) * h.y0 + 2 * (1 - u) * u * h.top + u * u * y1;
+      p.face = h.x1 >= h.x0 ? 1 : -1;
+      if (u >= 1) {
+        p.hop = null; p.vy = 0; p.vx = 0;
+        p.x = Math.max(h.pl.x + 10, Math.min(h.pl.x + h.pl.w - 10, h.x1)); // platform may have moved
+        this.landOn(h.pl, y1 - 1);
+      }
+    },
+    landOn(pl, prevY) {
+      const p = this.p;
+      if (pl.kind === "answer") {
+        if (pl.state === "right") { this.stand(pl); return; }
+        this.tries++;
+        if (pl.i === this.q.correct) {
+          this.stand(pl);
+          pl.state = "right";
+          const gain = this.watched ? 1 : Math.max(1, 4 - this.tries);   // 1 coin after a walkthrough
+          this.earned += gain; coins += gain; this.fbGain = gain;
+          Sound.right(); setTimeout(() => Sound.coin(), 260);
+          this.phase = "settle";
+          setTimeout(() => this.openFeedback(true), 420);
+        } else {
+          pl.state = "crumble"; pl.t = 0;               // drops Bit back to the checkpoint floor
+          this.mistakes++; if (!settings.calm) this.hearts--;
+          this.pendingWrong = pl.i; this.shake = settings.reduceMotion ? 0 : 0.25;
+          Sound.wrong(); p.vy = -120; p.onGround = false;
+        }
+        return;
+      }
+      this.stand(pl);
+      if (prevY < pl.y - 30) p.squash = 1;
+      if (this.pendingWrong !== null) { this.openFeedback(false); return; }
+      // reaching a checkpoint floor opens its question
+      if (pl.gate === this.qk && !this.active) {
+        this.active = true; this.tries = 0; this.hint = "";
+        say(`Question ${this.qk + 1}. Press R to hear it.`);
+      }
+
+    },
+    stand(pl) { const p = this.p; p.y = pl.y; p.vy = 0; p.onGround = true; p.ground = pl; },
+    collect() {
+      const p = this.p;
+      for (const c of tower.coins) {
+        if (!c.got && Math.abs(c.x - p.x) < 24 && Math.abs(c.y - (p.y - 24)) < 30) { c.got = true; coins++; this.earned++; Sound.coin(); }
+      }
+      if (!settings.calm) for (const s of tower.sparks) {
+        if (p.stun <= 0 && Math.abs(s.x - p.x) < 22 && Math.abs((s.plat.y - 12) - (p.y - 24)) < 28) {
+          p.stun = 0.5; p.vx = (p.x < s.x ? -1 : 1) * 330; p.vy = -380; p.onGround = false; p.ground = null;
+          this.hint = "Zapped by a spark! Jump over them."; Sound.bump();
+        }
+      }
+      const f = tower.flag;
+      if (!endless && this.qk >= L.QUESTIONS_PER_STAGE && Math.abs(p.x - f.x) < 30 && Math.abs(p.y - f.y) < 10) go(makeResults(this));
+    },
+    updateCamera(dt) {
+      const p = this.p;
+      let target;
+      if (this.active) target = tower.gates[this.qk].y - GATE_SCREEN_Y;  // frame the question floor
+      else target = p.y - 330;
+      target = Math.min(target, -GATE_SCREEN_Y);                        // never below the ground
+      target = Math.max(target, tower.topY - 300);
+      this.camY += settings.reduceMotion ? target - this.camY : (target - this.camY) * Math.min(1, dt * 5);
+    },
+    openFeedback(ok) {
+      this.phase = "feedback";
+      const q = this.q;
+      this.fb = ok ? { ok: true, lines: q.explain, gain: this.fbGain }
+                   : { ok: false, choice: this.pendingWrong, lines: [q.options[this.pendingWrong].why] };
+      this.pendingWrong = null;
+      say((ok ? "Correct. " : `Not quite. Option ${L.LETTERS[this.fb.choice]}. `) + this.fb.lines.join(" ")
+        + (ok ? " Press Enter to continue." : " Press Enter to see how to solve it, or T to try again."));
+    },
+    closeFeedback() {
+      const fb = this.fb;
+      this.fb = null;
+      if (fb.ok) {
+        tower.gates[this.qk].answers.forEach((a) => { if (a.state !== "right") a.state = "gone"; });
+        this.qk++; this.active = false; this.phase = "play"; this.watched = false; this.usedFifty = false;
+        this.hint = !endless && this.qk >= L.QUESTIONS_PER_STAGE ? "All answered! Climb to the flag." : "Jump up to keep climbing.";
+        if (endless) {
+          grow(); this.setTheme();
+          if (this.qk % 5 === 0 && this.hearts < 3 && !settings.calm) { this.hearts++; this.hint = `Floor ${this.qk}! A heart is restored.`; }
+        }
+        say(this.hint);
+      } else {
+        tower.gates[this.qk].answers[fb.choice].state = "gone";
+        if (this.hearts <= 0) { go(endless ? makeEndlessResults(this) : makeResults(this, true)); return; }
+        this.phase = "play";
+        say("Try another platform.");
+      }
+    },
+    // ---------- drawing ----------
+    draw() {
+      const sx = this.shake > 0 ? (Math.random() - 0.5) * 8 : 0;
+      ctx.save(); ctx.translate(sx, 0);
+      drawTowerBg(this.world.id, this.camY, endless ? null : tower.topY);
+      const cy = this.camY;
+      for (const pl of tower.plats) drawPlat(this, pl, cy);
+      for (const c of tower.coins) if (!c.got) drawCoin(c.x, c.y - cy, this.t);
+      if (!settings.calm) for (const s of tower.sparks) drawSpark(s.x, s.plat.y - 14 - cy, this.t);
+      if (!endless) drawFlag(tower.flag.x, tower.flag.y - cy, this.qk >= L.QUESTIONS_PER_STAGE);
+      drawPlayer(this.p, this.p.y - cy, this.t);
+      drawWalls(this.world.id, cy);
+      ctx.restore();
+      // clickable platforms (assisted hop): only when Bit is standing
+      if (this.phase === "play" && this.p.onGround) {
+        for (const pl of tower.plats) {
+          if (pl.kind === "floor" || pl.state === "gone" || pl.state === "crumble") continue;
+          if (pl.kind === "answer" && !(this.active && pl.k === this.qk)) continue;
+          const y = pl.y - cy;
+          if (y < 40 || y > H) continue;
+          hit(pl.x, y - 50, pl.w, 80, () => this.tryHop(pl));
+        }
+      }
+      drawHud(this);
+      if (this.active) drawQuestion(this);
+      else drawClimbBanner(this);
+      drawControls(this);
+      if (this.phase === "feedback") drawFeedback(this);
+    },
+  };
+  return S;
+}
+
+/* ---------- tower drawing ---------- */
+const THEME = {
+  1: { top: "#7CC48C", side: "#2F5E45", dark: "#1E3B2C", wall: "#20362C", brick: "#2C4B3B", glow: "#5EE0C8" },
+  2: { top: "#E8A55A", side: "#9A5A2B", dark: "#5E3418", wall: "#4A2A16", brick: "#6A3D20", glow: "#FFB454" },
+  3: { top: "#D9B45E", side: "#7B5B2A", dark: "#43311A", wall: "#2E241A", brick: "#46372A", glow: "#E8C26A" },
+  4: { top: "#F2CE4E", side: "#5C6478", dark: "#363C4C", wall: "#1D2233", brick: "#2B3248", glow: "#8AB8FF" },
+};
+function drawTowerBg(wid, camY, topY) {
+  // the background drifts slowly with height (parallax) and darkens near the top
+  const im = IMG["bg_w" + wid];
+  let prog;
+  if (topY === null) { const u = (-camY / 2400) % 2; prog = u < 1 ? u : 2 - u; }   // endless: drift up and back
+  else prog = Math.max(0, Math.min(1, camY / (topY - 300)));
+  if (ready(im)) {
+    const s = 1.35, iw = im.width * s, ih = im.height * s;
+    const off = (ih - H) * (1 - prog);
+    ctx.drawImage(im, (W - iw) / 2, -off, iw, ih);
+  } else { ctx.fillStyle = "#1B2540"; ctx.fillRect(0, 0, W, H); }
+  ctx.fillStyle = `rgba(5,9,18,${0.2 + 0.25 * prog})`; ctx.fillRect(0, 0, W, H);
+}
+function drawWalls(wid, camY) {
+  const th = THEME[wid];
+  for (const x0 of [0, WALL_R]) {
+    ctx.fillStyle = th.wall; ctx.fillRect(x0, 0, WALL_L, H);
+    ctx.fillStyle = th.brick;
+    const off = ((-camY % 40) + 40) % 40;
+    for (let y = -40 + off; y < H; y += 40) {
+      const row = Math.round((y - off) / 40) & 1;
+      ctx.fillRect(x0 + 3 + (row ? 0 : 10), y + 3, 24, 16);
+      ctx.fillRect(x0 + 3 + (row ? 10 : 0), y + 23, 24, 14);
+    }
+  }
+}
+function drawPlat(S, pl, cy) {
+  const th = THEME[(pl.wi !== undefined ? pl.wi : S.wi) + 1];
+  const y = pl.y - cy + (pl.dy || 0);
+  if (y < -40 || y > H + 40) return;
+  if (pl.kind === "floor") {
+    ctx.fillStyle = th.side; ctx.fillRect(pl.x, y, pl.w, 18);
+    ctx.fillStyle = th.top; ctx.fillRect(pl.x, y, pl.w, 6);
+    ctx.fillStyle = th.dark; for (let x = pl.x + 10; x < pl.x + pl.w; x += 36) ctx.fillRect(x, y + 10, 16, 4);
+    if (pl.gate !== undefined) {                     // checkpoint terminal with the question number
+      const solved = pl.gate < S.qk;
+      ctx.fillStyle = "rgba(10,16,30,0.9)"; roundRect(pl.x + 30, y - 54, 56, 50, 6); ctx.fill();
+      ctx.strokeStyle = solved ? C.right : th.glow; ctx.lineWidth = 2; roundRect(pl.x + 30, y - 54, 56, 50, 6); ctx.stroke();
+      text(solved ? "✓" : `Q${pl.gate + 1}`, pl.x + 58, y - 22, 18, solved ? C.right : C.ink, "center", 700);
+    }
+    return;
+  }
+  if (pl.kind === "answer") {
+    if (pl.k !== S.qk && pl.state !== "right") return;   // answers appear for the current question only
+    if (pl.state === "gone") {
+      if (pl.k !== S.qk) return;
+      ctx.strokeStyle = pl.cut ? "rgba(195,204,221,0.6)" : "rgba(255,155,155,0.85)"; ctx.setLineDash([6, 5]); ctx.lineWidth = 2;
+      ctx.strokeRect(pl.x, pl.y - cy, pl.w, 20); ctx.setLineDash([]);
+      text(pl.cut ? `${L.LETTERS[pl.i]} 50/50` : `${L.LETTERS[pl.i]} ✗`, pl.x + pl.w / 2, pl.y - cy + 16, pl.cut ? 13 : 16, pl.cut ? C.soft : C.wrong, "center", 700);
+      return;
+    }
+    const lit = S.active && pl.k === S.qk;
+    ctx.globalAlpha = lit || pl.state === "right" ? 1 : 0.35;
+    ctx.fillStyle = th.side; ctx.fillRect(pl.x, y, pl.w, 20);
+    ctx.fillStyle = pl.state === "right" ? C.right : th.top; ctx.fillRect(pl.x, y, pl.w, 6);
+    ctx.fillStyle = "rgba(10,16,30,0.92)"; roundRect(pl.x + 22, y + 26, 60, 34, 7); ctx.fill();
+    shape(pl.i, pl.x + 40, y + 43, 8, MARK_COLORS[pl.i]);
+    text(L.LETTERS[pl.i], pl.x + 62, y + 50, 20, C.ink, "center", 700);
+    if (pl.state === "right") text("✓", pl.x + pl.w / 2, y - 64, 22, C.right, "center", 700);
+    ctx.globalAlpha = 1;
+    return;
+  }
+  // climb step: thick slab with a dark outline so it reads on any background
+  ctx.fillStyle = "rgba(5,9,18,0.85)"; ctx.fillRect(pl.x - 2, y - 2, pl.w + 4, 24);
+  ctx.fillStyle = th.side; ctx.fillRect(pl.x, y, pl.w, 20);
+  ctx.fillStyle = th.top; ctx.fillRect(pl.x, y, pl.w, 6);
+  ctx.fillStyle = th.dark; for (let x = pl.x + 8; x < pl.x + pl.w - 10; x += 22) ctx.fillRect(x, y + 11, 12, 4);
+  if (pl.moving) { text("◀ ▶", pl.x + pl.w / 2, y + 36, 13, C.ink, "center", 700); }
+}
+function drawCoin(x, y, t) {
+  const b = settings.reduceMotion ? 0 : Math.sin(t * 4 + x) * 3;
+  if (ready(IMG.coin)) ctx.drawImage(IMG.coin, x - 16, y - 16 + b, 32, 32);
+  else { ctx.fillStyle = "#FFD166"; ctx.beginPath(); ctx.arc(x, y + b, 10, 0, 7); ctx.fill(); }
+}
+function drawSpark(x, y, t) {
+  // an electric spark: jagged star + bright core (code-drawn)
+  const r = 11 + (settings.reduceMotion ? 0 : Math.sin(t * 20) * 2);
+  ctx.fillStyle = "#FFE066"; ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const a = (i / 10) * Math.PI * 2 + t * 3, rr = i % 2 ? r * 0.45 : r;
+    ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr);
+  }
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = "#1A0E2E"; ctx.lineWidth = 2.5; ctx.stroke();   // dark outline: visible on light or brass backgrounds
+  ctx.fillStyle = "#FFFFFF"; ctx.beginPath(); ctx.arc(x, y, 3.5, 0, 7); ctx.fill();
+}
+function drawFlag(x, y, open) {
+  if (y < -100 || y > H + 100) return;
+  if (ready(IMG.flag)) { ctx.globalAlpha = open ? 1 : 0.4; ctx.drawImage(IMG.flag, x - 30, y - IMG.flag.height); ctx.globalAlpha = 1; }
+  if (!open) text("answer all 3", x, y - 102, 13, C.soft, "center");
+}
+function drawPlayer(p, sy, t) {
+  const im = IMG.player_idle;
+  ctx.save(); ctx.translate(p.x, sy);
+  let sx = 1, syy = 1, rot = 0;
+  if (!settings.reduceMotion) {
+    if (!p.onGround) { sx = 0.92; syy = 1.08; }
+    if (p.squash > 0) { sx = 1 + 0.18 * p.squash; syy = 1 - 0.15 * p.squash; }
+    if (p.stun > 0) rot = Math.sin(p.stun * 40) * 0.3;
+    if (p.onGround && Math.abs(p.vx) > 10) rot += Math.sin(t * 18) * 0.06;
+  }
+  ctx.rotate(rot); ctx.scale(sx * p.face, syy);
+  if (ready(im)) ctx.drawImage(im, -im.width / 2, -im.height);
+  else { ctx.fillStyle = "#222"; ctx.fillRect(-18, -46, 36, 46); ctx.fillStyle = "#5EE0FF"; ctx.fillRect(-8, -38, 16, 10); }
+  drawHat(wardrobe.wearing, headAnchor.x, headAnchor.y);   // moves, squashes, and flips with Bit
+  ctx.restore();
+}
+function drawHud(S) {
+  panel(8, 6, W - 16, 34, C.panel);
+  if (S.endless) {
+    text(`Endless: ${S.world.name}`, 22, 29, 16, C.world[S.wi], "left", 700);
+    text(`Floor ${S.qk}   Best ${Save.best}`, 250, 29, 15, C.soft);
+  } else {
+    text(`${S.world.name}, stage ${S.si + 1}`, 22, 29, 16, C.world[S.wi], "left", 700);
+    const done = Math.min(S.qk, L.QUESTIONS_PER_STAGE);
+    text(`Questions ${done}/${L.QUESTIONS_PER_STAGE}`, 250, 29, 15, C.soft);
+  }
+  const hx = W - 420;
+  for (let i = 0; i < 3; i++) {
+    const on = settings.calm || i < S.hearts;
+    if (ready(IMG.heart)) { ctx.globalAlpha = on ? 1 : 0.25; ctx.drawImage(IMG.heart, hx + i * 28, 11, 22, 22); ctx.globalAlpha = 1; }
+  }
+  text(settings.calm ? "calm" : `${S.hearts}/3`, hx + 88, 29, 15, C.ink);
+  if (ready(IMG.coin)) ctx.drawImage(IMG.coin, hx + 136, 7, 30, 30);
+  text(String(coins), hx + 168, 29, 16, C.ink, "left", 700);
+  // mouse buttons: read aloud, sound, menu
+  button("🔈 Read", W - 206, 9, 74, 28, false, () => S.readAloud(), null, 14);
+  button(settings.muted ? "Sound off" : "Sound on", W - 128, 9, 72, 28, false, () => (settings.muted = !settings.muted), null, 13);
+  button("Menu", W - 52, 9, 40, 28, false, () => go(makePause(S)), null, 13);
+}
+function drawClimbBanner(S) {
+  const msg = S.hint || (S.endless ? `Climb to floor ${S.qk + 1} (${L.WORLDS[S.wi].name}).`
+    : S.qk >= L.QUESTIONS_PER_STAGE ? "All answered! Climb to the flag." : `Climb to question ${S.qk + 1}.`);
+  ctx.font = font(16, 700);
+  const w = ctx.measureText(msg).width + 36;
+  panel(W / 2 - w / 2, 48, w, 32);
+  text(msg, W / 2, 70, 16, S.hint ? C.focus : C.ink, "center", 700);
+}
+function drawQuestion(S) {
+  const q = S.q, wid = S.world.id;
+  const x = 52, y = 46, w = W - 104, h = 252;
+  panel(x, y, w, h, C.panel, C.world[wid - 1]);
+  const hasVis = !!q.visual;
+  const textW = hasVis ? 470 : w - 40;
+  ctx.font = font(18, 700); ctx.fillStyle = C.ink;
+  let ty = y + 28;
+  for (const line of q.prompt) for (const ln of wrapRich(line, textW)) { drawRich(ln, x + 18, ty); ty += 23; }
+  ty += 8;
+  q.options.forEach((o, i) => {
+    const pl = S.tower.gates[S.qk].answers[i];
+    const gone = pl.state === "gone";
+    ctx.font = font(17, 400);
+    const lines = wrapRich(o.text, textW - 50);
+    const rowH = 21 * lines.length + 6;
+    const hov = !gone && mouse.x >= x + 8 && mouse.x <= x + 8 + textW && mouse.y >= ty - 18 && mouse.y <= ty - 18 + rowH;
+    if (hov) { ctx.fillStyle = "rgba(255,209,102,0.12)"; ctx.fillRect(x + 8, ty - 18, textW, rowH); }
+    ctx.globalAlpha = gone ? 0.45 : 1;
+    const mk = pl.cut ? C.soft : C.wrong;
+    if (gone) text(pl.cut ? "–" : "✗", x + 28, ty, 17, mk, "center", 700); else shape(i, x + 28, ty - 6, 7, MARK_COLORS[i]);
+    ctx.font = font(17, 700); ctx.fillStyle = gone ? mk : C.ink; ctx.fillText(L.LETTERS[i], x + 40, ty);
+    ctx.font = font(17, 400); ctx.fillStyle = C.ink;
+    lines.forEach((ln, j) => {
+      const wdt = drawRich(ln, x + 64, ty + j * 21);
+      if (gone) { ctx.fillStyle = mk; ctx.fillRect(x + 62, ty + j * 21 - 6, wdt + 4, 1.5); ctx.fillStyle = C.ink; }
+    });
+    ctx.globalAlpha = 1;
+    if (!gone && S.phase === "play") hit(x + 8, ty - 18, textW, rowH, () => S.tryHop(pl));
+    ty += rowH;
+  });
+  if (hasVis) drawVisual(q.visual, x + 510, y + 16, w - 528, h - 32, wid);
+  // 50/50 lifeline (bottom-left of the box, under the options)
+  if (S.phase === "play") {
+    const left = S.tower.gates[S.qk].answers.filter((a) => a.state !== "gone").length;
+    const can = !S.usedFifty && left > 2 && coins >= FIFTY_COST;
+    const label = S.usedFifty ? "50/50 used" : `50/50 (F): ${FIFTY_COST} Gavin coins`;
+    ctx.globalAlpha = can ? 1 : 0.55;
+    ctx.fillStyle = C.panel; roundRect(x, y + h + 6, 262, 34, 8); ctx.fill();
+    button(label, x + 4, y + h + 8, 254, 30, can, () => S.fifty(), null, 14);
+    ctx.globalAlpha = 1;
+  }
+}
+function drawVisual(v, x, y, w, h, wid) {
+  if (v.kind === "kmap") {
+    const rows = v.cells.length, cols = v.cells[0].length;
+    const cs = Math.min(44, Math.floor((h - 50) / rows), Math.floor((w - 60) / cols));
+    const gx = x + 54, gy = y + 44;
+    ctx.strokeStyle = C.soft; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(gx - 44, gy - 40); ctx.lineTo(gx, gy); ctx.stroke();
+    text(v.colVars, gx - 6, gy - 30, 15, C.soft, "left", 700);
+    text(v.rowVars, gx - 46, gy - 4, 15, C.soft, "left", 700);
+    v.colLabels.forEach((lb, c) => text(lb, gx + c * cs + cs / 2, gy - 8, 14, C.soft, "center"));
+    v.rowLabels.forEach((lb, r) => text(lb, gx - 8, gy + r * cs + cs / 2 + 5, 14, C.soft, "right"));
+    v.cells.forEach((row, r) => row.forEach((val, c) => {
+      const cx = gx + c * cs, cy = gy + r * cs;
+      ctx.fillStyle = val === "1" ? "rgba(94,224,200,0.22)" : val === "X" ? "rgba(255,209,102,0.16)" : "rgba(255,255,255,0.03)";
+      ctx.fillRect(cx, cy, cs, cs); ctx.strokeStyle = C.line; ctx.strokeRect(cx, cy, cs, cs);
+      text(val, cx + cs / 2, cy + cs / 2 + 7, 20, val === "0" ? C.soft : C.ink, "center", val === "0" ? 400 : 700);
+    }));
+    ctx.strokeStyle = C.world[wid - 1]; ctx.lineWidth = 2; ctx.strokeRect(gx, gy, cols * cs, rows * cs);
+  } else if (v.kind === "table") {
+    const cols = v.head.length, rows = v.rows.length + 1;
+    const cw = Math.min(74, Math.floor(w / cols)), rh = Math.min(32, Math.floor(h / rows));
+    v.head.forEach((hd, c) => {
+      ctx.fillStyle = "rgba(255,255,255,0.07)"; ctx.fillRect(x + c * cw, y, cw, rh);
+      text(hd, x + c * cw + cw / 2, y + rh / 2 + 5, 13, C.soft, "center", 700);
+    });
+    v.rows.forEach((row, r) => row.forEach((cell, c) => {
+      const cx = x + c * cw, cy = y + (r + 1) * rh;
+      ctx.strokeStyle = C.line; ctx.strokeRect(cx, cy, cw, rh);
+      text(cell, cx + cw / 2, cy + rh / 2 + 6, 17, c === 0 ? C.soft : C.ink, "center", c === 0 ? 700 : 400);
+    }));
+  }
+}
+function drawControls(S) {
+  ctx.fillStyle = "rgba(10,16,30,0.88)"; ctx.fillRect(0, H - 24, W, 24);
+  const t = S.active
+    ? "← → move   Space jump   1–4 or click an answer to hop there   F 50/50   R read aloud   Esc menu"
+    : "← → move   Space jump (hold = higher)   H or click a platform to hop up   R read aloud   Esc menu";
+  text(t, W / 2, H - 7, 13, C.soft, "center");
+}
+function drawFeedback(S) {
+  const fb = S.fb;
+  ctx.fillStyle = "rgba(3,6,12,0.5)"; ctx.fillRect(0, 0, W, H);
+  const x = 130, w = 700;
+  ctx.font = font(18);
+  const body = fb.lines.flatMap((ln) => wrapRich(ln, w - 56));
+  const h = 116 + body.length * 26 + (fb.ok ? 0 : 14);
+  const y = Math.min(300, H - 30 - h);
+  panel(x, y, w, h, C.panelSolid, fb.ok ? C.right : C.wrong);
+  ctx.lineWidth = 3; ctx.strokeStyle = fb.ok ? C.right : C.wrong; roundRect(x, y, w, h, 10); ctx.stroke();
+  text(fb.ok ? "✓ Correct" : `✗ Not quite: option ${L.LETTERS[fb.choice]}`, x + 28, y + 42, 25, fb.ok ? C.right : C.wrong, "left", 700);
+  if (!fb.ok) text("Enter: show me how    T: try again", x + 28, y + h - 12, 13, C.soft);
+  ctx.font = font(18); ctx.fillStyle = C.ink;
+  body.forEach((ln, i) => drawRich(ln, x + 28, y + 80 + i * 26));
+  const fy = y + 84 + body.length * 26;
+  text(`From ${S.q.cite}`, x + 28, fy, 15, C.soft);
+  const extra = fb.ok ? `+${fb.gain} Gavin coin${fb.gain > 1 ? "s" : ""}` : settings.calm ? "Calm mode: no heart lost" : `−1 heart (${S.hearts} left)`;
+  text(extra, x + w - 200, fy, 15, fb.ok ? C.right : C.wrong, "right", 700);
+  if (fb.ok) button("Continue ▶", x + w - 178, y + 18, 150, 36, true, () => S.closeFeedback(), null, 16);
+  else {
+    button("Show me how ▶", x + w - 330, y + 18, 160, 36, true, () => S.openWalk(), null, 16);
+    button("Try again", x + w - 162, y + 18, 134, 36, false, () => S.closeFeedback(), null, 16);
+  }
+  button("🔈 Read", x + w - 162, fy - 22, 134, 30, false, () => speak(fb.lines.join(" ")), null, 14);
+}
+
+/* ---------- animated walkthrough (after a wrong answer) ----------
+   Plays the question's solution one step at a time (auto-advances; Space
+   pauses). Whatever is new in a step fades in. Closing it returns to the
+   platforms to try again; a correct landing after watching earns 1 coin. */
+const GROUP_COLORS = ["#5EE0C8", "#FFB454", "#F7A8D8", "#8AB8FF", "#9BE7B0", "#E8C26A"];
+function makeWalk(S) {
+  const steps = S.q.walk;
+  const self = {
+    i: 0, t: 0, playing: !settings.reduceMotion, narrate: false,
+    enter() { this.show(0); },
+    show(i) {
+      this.i = Math.max(0, Math.min(steps.length - 1, i)); this.t = 0;
+      const st = steps[this.i];
+      if (this.narrate) speak(st.text); else say(`Step ${this.i + 1} of ${steps.length}. ${st.text}`);
+    },
+    dur() { return Math.max(3.4, 1.4 + steps[this.i].text.length * 0.045); },
+    close() { if ("speechSynthesis" in window) speechSynthesis.cancel(); S.watched = true; scene = S; S.closeFeedback(); },
+    key(k) {
+      if (k === "ArrowRight" || k.toLowerCase() === "d") this.show(this.i + 1);
+      if (k === "ArrowLeft" || k.toLowerCase() === "a") this.show(this.i - 1);
+      if (k === " ") this.playing = !this.playing;
+      if (k.toLowerCase() === "r") speak(steps[this.i].text);
+      if (k === "Enter") { if (this.i === steps.length - 1) this.close(); else this.show(this.i + 1); }
+      if (k === "Escape") this.close();
+    },
+    update(dt) {
+      this.t += dt;
+      const speaking = this.narrate && "speechSynthesis" in window && speechSynthesis.speaking;
+      if (this.playing && !speaking && this.t > this.dur() && this.i < steps.length - 1) this.show(this.i + 1);
+    },
+    draw() {
+      S.draw(); hits = [];
+      ctx.fillStyle = "rgba(3,6,12,0.7)"; ctx.fillRect(0, 0, W, H);
+      panel(30, 40, 900, 462, C.panelSolid, C.world[S.wi]);
+      text("How to solve it", 56, 80, 26, C.ink, "left", 700);
+      text(`Step ${this.i + 1} of ${steps.length}`, 900, 80, 16, C.soft, "right", 700);
+      // progress dots (clickable)
+      steps.forEach((_, k) => {
+        const dx = 300 + k * 22;
+        ctx.fillStyle = k === this.i ? C.focus : k < this.i ? C.soft : C.line;
+        ctx.beginPath(); ctx.arc(dx, 74, k === this.i ? 6 : 4.5, 0, 7); ctx.fill();
+        hit(dx - 9, 64, 18, 20, () => this.show(k));
+      });
+      const st = steps[this.i];
+      const fade = settings.reduceMotion ? 1 : Math.min(1, this.t / 0.45);
+      drawWalkVisual(st.vis, 56, 104, 520, 330, st.fresh, fade, S.world.id);
+      // step text
+      ctx.font = font(19); ctx.fillStyle = C.ink;
+      const lines = wrapRich(st.text, 300);
+      ctx.globalAlpha = settings.reduceMotion ? 1 : Math.min(1, 0.35 + this.t / 0.35);
+      lines.forEach((ln, k) => drawRich(ln, 600, 132 + k * 28));
+      ctx.globalAlpha = 1;
+      if (st.answer) { text("Answer:", 600, 132 + lines.length * 28 + 16, 15, C.right, "left", 700);
+        ctx.font = font(18, 700); ctx.fillStyle = C.right; drawRich(st.answer, 600, 132 + lines.length * 28 + 42); }
+      // auto-play progress bar
+      if (this.playing && this.i < steps.length - 1) {
+        ctx.fillStyle = C.line; ctx.fillRect(600, 410, 300, 4);
+        ctx.fillStyle = C.focus; ctx.fillRect(600, 410, 300 * Math.min(1, this.t / this.dur()), 4);
+      }
+      // controls
+      button("◀ Back", 56, 448, 110, 38, false, () => this.show(this.i - 1), null, 16);
+      button(this.playing ? "❚❚ Pause" : "▶ Play", 176, 448, 120, 38, false, () => (this.playing = !this.playing), null, 16);
+      button("Next ▶", 306, 448, 110, 38, false, () => this.show(this.i + 1), null, 16);
+      button(this.narrate ? "🔈 Narrate: on" : "🔈 Narrate: off", 426, 448, 160, 38, false,
+        () => { this.narrate = !this.narrate; if (this.narrate) speak(steps[this.i].text); else if ("speechSynthesis" in window) speechSynthesis.cancel(); }, null, 15);
+      button(this.i === steps.length - 1 ? "Got it: try again ▶" : "Skip: try again", 650, 448, 250, 38, this.i === steps.length - 1, () => this.close(), null, 16);
+      text("← → step    Space pause    R read    Enter next    Esc close", 480, 520, 13, C.soft, "center");
+    },
+  };
+  return self;
+}
+
+function drawWalkVisual(v, x, y, w, h, freshIdx, fade, wid) {
+  if (!v) return;
+  ctx.save();
+  if (v.kind === "kmap") {
+    const rows = v.cells.length, cols = v.cells[0].length;
+    const cs = Math.min(58, Math.floor((h - 70) / rows), Math.floor((w - 260) / cols));
+    const gx = x + 80, gy = y + 56;
+    ctx.strokeStyle = C.soft; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(gx - 54, gy - 48); ctx.lineTo(gx, gy); ctx.stroke();
+    text(v.colVars, gx - 6, gy - 34, 16, C.soft, "left", 700);
+    text(v.rowVars, gx - 58, gy - 4, 16, C.soft, "left", 700);
+    v.colLabels.forEach((lb, c) => text(lb, gx + c * cs + cs / 2, gy - 10, 15, C.soft, "center"));
+    v.rowLabels.forEach((lb, r) => text(lb, gx - 10, gy + r * cs + cs / 2 + 5, 15, C.soft, "right"));
+    v.cells.forEach((row, r) => row.forEach((val, c) => {
+      ctx.fillStyle = "rgba(255,255,255,0.04)"; ctx.fillRect(gx + c * cs, gy + r * cs, cs, cs);
+      ctx.strokeStyle = C.line; ctx.lineWidth = 1; ctx.strokeRect(gx + c * cs, gy + r * cs, cs, cs);
+    }));
+    // groups: fill + thick colored cell borders + number badge (not color alone)
+    (v.groups || []).forEach((g, gi) => {
+      const a = gi === freshIdx ? fade : 1, col = GROUP_COLORS[gi % GROUP_COLORS.length];
+      const set = new Set(g.cells.map(([r, c]) => r + "," + c));
+      ctx.globalAlpha = 0.28 * a; ctx.fillStyle = col;
+      g.cells.forEach(([r, c]) => ctx.fillRect(gx + c * cs + 3, gy + r * cs + 3, cs - 6, cs - 6));
+      ctx.globalAlpha = a; ctx.strokeStyle = col; ctx.lineWidth = 3.5;
+      g.cells.forEach(([r, c]) => {       // draw only the outer edges of the group
+        const X = gx + c * cs, Y = gy + r * cs, ins = 3 + (gi % 3) * 3;
+        ctx.beginPath();
+        if (!set.has(r - 1 + "," + c)) { ctx.moveTo(X + ins, Y + ins); ctx.lineTo(X + cs - ins, Y + ins); }
+        if (!set.has(r + 1 + "," + c)) { ctx.moveTo(X + ins, Y + cs - ins); ctx.lineTo(X + cs - ins, Y + cs - ins); }
+        if (!set.has(r + "," + (c - 1))) { ctx.moveTo(X + ins, Y + ins); ctx.lineTo(X + ins, Y + cs - ins); }
+        if (!set.has(r + "," + (c + 1))) { ctx.moveTo(X + cs - ins, Y + ins); ctx.lineTo(X + cs - ins, Y + cs - ins); }
+        ctx.stroke();
+        ctx.fillStyle = col; ctx.font = font(12, 700);
+        ctx.fillText(g.label, X + 5 + (gi % 3) * 10, Y + cs - 6);
+      });
+      ctx.globalAlpha = 1;
+    });
+    v.cells.forEach((row, r) => row.forEach((val, c) =>
+      text(val, gx + c * cs + cs / 2, gy + r * cs + cs / 2 + 8, 22, val === "0" ? C.soft : C.ink, "center", val === "0" ? 400 : 700)));
+    ctx.strokeStyle = C.world[wid - 1]; ctx.lineWidth = 2; ctx.strokeRect(gx, gy, cols * cs, rows * cs);
+    // legend: group number -> term
+    ctx.font = font(16, 700);
+    (v.groups || []).forEach((g, gi) => {
+      const lx = gx + cols * cs + 24, ly = gy + 18 + gi * 30;   // legend column, right of the map
+      ctx.globalAlpha = gi === freshIdx ? fade : 1;
+      ctx.fillStyle = GROUP_COLORS[gi % GROUP_COLORS.length]; ctx.fillText(g.label + ":", lx, ly);
+      ctx.fillStyle = C.ink; drawRich(g.term, lx + 22, ly);
+      ctx.globalAlpha = 1;
+    });
+  } else if (v.kind === "table") {
+    const cols = v.head.length, rows = v.rows.length + 1;
+    const cw = Math.min(86, Math.floor(w / cols)), rh = Math.min(40, Math.floor((h - 50) / rows));
+    let ty = y;
+    if (v.startNote) { text(v.startNote, x, y + 16, 16, C.soft, "left", 700); ty += 28; }
+    v.head.forEach((hd, c) => {
+      ctx.fillStyle = "rgba(255,255,255,0.08)"; ctx.fillRect(x + c * cw, ty, cw, rh);
+      text(hd, x + c * cw + cw / 2, ty + rh / 2 + 5, 14, C.soft, "center", 700);
+    });
+    const hlR = new Set([].concat(v.hlRow >= 0 ? [v.hlRow] : [], v.hlRows || []));
+    const hlC = new Set((v.hlCells || []).map(([r, c]) => r + "," + c));
+    v.rows.forEach((row, r) => row.forEach((cell, c) => {
+      const cx = x + c * cw, cy = ty + (r + 1) * rh;
+      if (hlR.has(r) || hlC.has(r + "," + c)) { ctx.globalAlpha = fade; ctx.fillStyle = "rgba(255,209,102,0.22)"; ctx.fillRect(cx, cy, cw, rh); ctx.globalAlpha = 1; }
+      ctx.strokeStyle = hlC.has(r + "," + c) ? C.focus : C.line; ctx.lineWidth = hlC.has(r + "," + c) ? 2.5 : 1; ctx.strokeRect(cx, cy, cw, rh);
+      text(cell, cx + cw / 2, cy + rh / 2 + 6, cell.length > 6 ? 14 : 18, c === 0 ? C.soft : C.ink, "center", c === 0 ? 700 : 400);
+    }));
+    if (v.path) { ctx.font = font(18, 700); ctx.fillStyle = C.focus; ctx.fillText(v.path, x, ty + rows * rh + 32); }
+  } else if (v.kind === "add") {
+    // columns: COUT, bit 3, bit 2, bit 1, bit 0
+    const cw = 64, x0 = x + 90, rowsY = { carry: y + 50, a: y + 110, b: y + 160, s: y + 240 };
+    const colX = (pos) => x0 + (4 - pos) * cw;           // pos 4 = carry-out column
+    if (v.col >= 0) { ctx.globalAlpha = fade; ctx.fillStyle = "rgba(255,209,102,0.16)"; ctx.fillRect(colX(v.col) - cw / 2 + 4, y + 22, cw - 8, 240); ctx.globalAlpha = 1; }
+    text("carry", x, rowsY.carry, 15, C.soft, "left", 700);
+    text(v.labels.a, x, rowsY.a, 18, C.soft, "left", 700);
+    text(v.labels.b, x, rowsY.b, 18, C.soft, "left", 700);
+    text(v.labels.s, x, rowsY.s, 18, C.soft, "left", 700);
+    for (let pos = 0; pos <= 4; pos++) {
+      const cx = colX(pos);
+      const c = v.carry[pos];
+      if (c !== null && c !== undefined && (pos > 0 || v.labels.cin)) text(String(c), cx, rowsY.carry, 18, C.focus, "center", 700);
+      if (pos < 4) {
+        text(v.a[3 - pos], cx, rowsY.a, 30, C.ink, "center", 700);
+        text(v.b[3 - pos], cx, rowsY.b, 30, C.ink, "center", 700);
+        if (v.sum[pos] !== null) text(String(v.sum[pos]), cx, rowsY.s, 30, C.right, "center", 700);
+        text(`bit ${pos}`, cx, y + 290, 12, C.soft, "center");
+      } else if (v.carry[4] !== null && v.labels.cin) text(String(v.carry[4]), cx, rowsY.s, 30, C.right, "center", 700);
+    }
+    text(v.labels.cin ? "COUT" : "carry-out", colX(4), y + 290, 12, C.soft, "center");
+    text("+", x0 - 52, rowsY.b, 26, C.soft, "center", 700);
+    ctx.fillStyle = C.soft; ctx.fillRect(x0 - 40, rowsY.b + 22, cw * 4 + 40, 2.5);
+  } else if (v.kind === "bits") {
+    const nb = Math.max(1, ...v.rows.map((r) => r.bits.length));
+    const bw = Math.min(46, Math.floor((w - 170) / nb) - 7);
+    v.rows.forEach((row, r) => {
+      const ry = y + 30 + r * 70, last = r === v.rows.length - 1;
+      ctx.globalAlpha = last ? fade : 1;
+      text(row.label, x, ry + bw / 2 + 6, 16, C.soft, "left", 700);
+      [...row.bits].forEach((b, i) => {
+        const bx = x + 150 + i * (bw + 6);
+        const hl = (row.hl || []).includes(i);
+        ctx.fillStyle = hl ? "rgba(255,209,102,0.28)" : "rgba(255,255,255,0.05)"; ctx.fillRect(bx, ry, bw, bw);
+        ctx.strokeStyle = hl ? C.focus : C.line; ctx.lineWidth = hl ? 2.5 : 1; ctx.strokeRect(bx, ry, bw, bw);
+        text(b, bx + bw / 2, ry + bw / 2 + 9, 24, C.ink, "center", 700);
+      });
+      ctx.globalAlpha = 1;
+    });
+  }
+  ctx.restore();
+}
+
+/* ---------- endless results ---------- */
+function makeEndlessResults(S) {
+  const floors = S.qk, newBest = floors > Save.best;
+  if (newBest) Save.best = floors;
+  Save.write();
+  const items = [
+    { label: "Climb again", act: () => go(makeEndless()) },
+    { label: "Title screen", act: () => go(Title) },
+  ];
+  return {
+    sel: 0,
+    enter() { say(`Out of hearts. You reached floor ${floors}.${newBest ? " New best!" : ` Best: ${Save.best}.`}`); },
+    key(k) { menuKeys(k, items, this); },
+    update() {},
+    draw() {
+      drawCover("bg_w" + S.world.id);
+      ctx.fillStyle = "rgba(5,9,18,0.6)"; ctx.fillRect(0, 0, W, H);
+      panel(230, 90, 500, 340, C.panelSolid, newBest ? C.focus : C.world[S.wi]);
+      text("Endless climb over", 260, 144, 32, C.ink, "left", 700);
+      text(`Floor ${floors}`, 260, 210, 46, newBest ? C.focus : C.ink, "left", 700);
+      text(newBest ? "★ New best!" : `Best: floor ${Save.best}`, 260, 244, 18, newBest ? C.focus : C.soft, "left", 700);
+      text(`${S.mistakes} wrong landing${S.mistakes === 1 ? "" : "s"}    +${S.earned} Gavin coins`, 260, 274, 16, C.ink);
+      menu(items, 252, 304, 320, 46, this, 19);
+    },
+  };
+}
+
+/* ---------- results ---------- */
+function makeResults(S, failed = false) {
+  const stars = failed ? 0 : S.mistakes === 0 ? 3 : S.mistakes <= 2 ? 2 : 1;
+  if (!failed) progress[S.wi].stars[S.si] = Math.max(progress[S.wi].stars[S.si], stars);
+  Save.write();
+  const items = [];
+  if (failed) items.push({ label: "Try this tower again", act: () => go(makeStage(S.wi, S.si)) });
+  if (!failed && S.si < 2) items.push({ label: "Next stage", act: () => go(makeStage(S.wi, S.si + 1)) });
+  if (!failed && S.si === 2 && S.wi < 3) items.push({ label: "Next tower", act: () => go(makeStage(S.wi + 1, 0)) });
+  if (!failed) items.push({ label: "Replay stage", act: () => go(makeStage(S.wi, S.si)) });
+  items.push({ label: "Tower map", act: () => { MapScene.sel = S.wi; go(MapScene); } });
+  return {
+    sel: 0,
+    enter() { say(failed ? "Out of hearts. Try again, or turn on calm mode in Settings." : `Stage clear. ${stars} of 3 stars.`); },
+    key(k) { menuKeys(k, items, this); },
+    update() {},
+    draw() {
+      drawCover("bg_w" + S.world.id);
+      ctx.fillStyle = "rgba(5,9,18,0.55)"; ctx.fillRect(0, 0, W, H);
+      panel(230, 80, 500, 380, C.panelSolid, failed ? C.wrong : C.world[S.wi]);
+      if (!failed && ready(IMG.flag)) ctx.drawImage(IMG.flag, 620, 100);
+      text(failed ? "Out of hearts" : "Summit reached", 260, 136, 34, C.ink, "left", 700);
+      text(`${S.world.name}, stage ${S.si + 1}: ${S.world.stages[S.si].name}`, 260, 168, 16, C.soft);
+      if (failed) {
+        ctx.font = font(17); ctx.fillStyle = C.ink;
+        wrapRich("The questions and the tower are new each time. Calm mode (Settings) turns hearts off.", 440)
+          .forEach((ln, i) => ctx.fillText(ln, 260, 212 + i * 24));
+      } else {
+        text("★".repeat(stars) + "☆".repeat(3 - stars), 260, 222, 40, C.focus);
+        text(`${stars} of 3 stars    ${S.mistakes} wrong landing${S.mistakes === 1 ? "" : "s"}    +${S.earned} Gavin coins`, 260, 254, 16, C.ink);
+      }
+      menu(items, 252, 290, 320, 42, this, 19);
+    },
+  };
+}
+
+/* ---------- hat shop ---------- */
+function makeShop(back) {
+  return {
+    sel: 0, msg: "", t: 0,
+    enter() { this.msg = ""; say(`Hat shop. You have ${coins} Gavin coins. ${this.describe()}`); },
+    describe() {
+      if (this.sel === HATS.length) return "No hat. Enter to take your hat off.";
+      const h = HATS[this.sel];
+      const st = wardrobe.wearing === h.id ? "wearing" : wardrobe.owned.includes(h.id) ? "owned, Enter to wear" : `${h.price} Gavin coins, Enter to buy`;
+      return `${h.name}: ${st}.`;
+    },
+    act() {
+      if (this.sel === HATS.length) { wardrobe.wearing = null; this.msg = "Hat off."; Save.write(); return; }
+      const h = HATS[this.sel];
+      if (wardrobe.owned.includes(h.id)) {
+        wardrobe.wearing = wardrobe.wearing === h.id ? null : h.id;
+        this.msg = wardrobe.wearing ? `Wearing the ${h.name.toLowerCase()}.` : "Hat off.";
+      } else if (coins >= h.price) {
+        coins -= h.price; wardrobe.owned.push(h.id); wardrobe.wearing = h.id;
+        this.msg = `Bought the ${h.name.toLowerCase()}!`; Sound.right();
+      } else { this.msg = `You need ${h.price - coins} more Gavin coins. Climb towers to earn them.`; Sound.bump(); }
+      Save.write(); say(this.msg);
+    },
+    key(k) {
+      const n = HATS.length + 1, cols = 3;
+      if (k === "ArrowRight") this.sel = (this.sel + 1) % n;
+      if (k === "ArrowLeft") this.sel = (this.sel + n - 1) % n;
+      if (k === "ArrowDown") this.sel = Math.min(n - 1, this.sel + cols);
+      if (k === "ArrowUp") this.sel = Math.max(0, this.sel - cols);
+      if (k.startsWith("Arrow")) { Sound.tick(); this.msg = ""; say(this.describe()); }
+      if (k === "Enter" || k === " ") this.act();
+      if (k === "Escape") go(back);
+    },
+    update(dt) { this.t += dt; },
+    draw() {
+      drawCover("bg_title"); ctx.fillStyle = "rgba(5,9,18,0.72)"; ctx.fillRect(0, 0, W, H);
+      text("Hat shop", 40, 62, 34, C.ink, "left", 700);
+      if (ready(IMG.coin_big)) ctx.drawImage(IMG.coin_big, W - 300, 30, 40, 40);
+      text(`${coins} Gavin coins`, W - 252, 61, 20, C.ink, "left", 700);
+      // preview: Bit wearing the selected hat (or the current one)
+      panel(40, 84, 250, 380, C.panelSolid);
+      const im = IMG.player_idle, previewHat = this.sel < HATS.length ? HATS[this.sel].id : null;
+      const bob = settings.reduceMotion ? 0 : Math.sin(this.t * 2.4) * 3;
+      if (ready(im)) {
+        ctx.save(); ctx.translate(165, 345 + bob); ctx.scale(2.6, 2.6);
+        ctx.drawImage(im, -im.width / 2, -im.height);
+        drawHat(previewHat, headAnchor.x, headAnchor.y);
+        ctx.restore();
+      }
+      const ph = this.sel < HATS.length ? HATS[this.sel] : null;
+      text(ph ? ph.name : "No hat", 165, 372, 20, C.ink, "center", 700);
+      const status = !ph ? (wardrobe.wearing ? "Take your hat off" : "Not wearing a hat")
+        : wardrobe.wearing === ph.id ? "Wearing it" : wardrobe.owned.includes(ph.id) ? "You own this" : `${ph.price} Gavin coins`;
+      text(status, 165, 398, 16, C.soft, "center");
+      const label = !ph ? "Take off" : wardrobe.owned.includes(ph.id) ? (wardrobe.wearing === ph.id ? "Take off" : "Wear") : "Buy";
+      button(label, 95, 414, 140, 38, true, () => this.act(), null, 18);
+      // grid of hats (3 columns) plus "No hat"
+      const all = HATS.concat([{ id: null, name: "No hat" }]);
+      all.forEach((h, i) => {
+        const cx = 310 + (i % 3) * 205, cy = 84 + Math.floor(i / 3) * 128, on = i === this.sel;
+        panel(cx, cy, 195, 118, C.panel, on ? C.focus : C.line);
+        if (on) { ctx.strokeStyle = C.focus; ctx.lineWidth = 3; roundRect(cx, cy, 195, 118, 10); ctx.stroke(); }
+        ctx.fillStyle = "rgba(195,204,221,0.22)"; ctx.beginPath(); ctx.ellipse(cx + 97, cy + 44, 52, 32, 0, 0, 7); ctx.fill(); // light backdrop: dark hats stay visible
+        if (h.id) drawHat(h.id, cx + 97, cy + 64, 1.3);
+        else text("—", cx + 97, cy + 58, 30, C.soft, "center");
+        text(h.name, cx + 97, cy + 88, 15, C.ink, "center", 700);
+        const st = !h.id ? "" : wardrobe.wearing === h.id ? "✓ wearing" : wardrobe.owned.includes(h.id) ? "owned" : `${h.price} coins`;
+        const can = h.id && !wardrobe.owned.includes(h.id) && coins >= h.price;
+        text(st, cx + 97, cy + 108, 14, wardrobe.wearing === h.id ? C.right : can || !h.id || wardrobe.owned.includes(h.id) ? C.soft : C.wrong, "center", 700);
+        hit(cx, cy, 195, 118, () => { if (this.sel === i) this.act(); else { this.sel = i; this.msg = ""; say(this.describe()); } });
+      });
+      if (this.msg) { panel(310, 474, 605, 34); text(this.msg, 612, 497, 16, C.focus, "center", 700); }
+      button("Back", 40, 474, 100, 34, false, () => go(back), null, 16);
+      text("Arrows choose   Enter buy or wear   Esc back   Click a hat twice to buy", 612, 528, 13, C.soft, "center");
+    },
+  };
+}
+
+/* ---------- pause, settings, info ---------- */
+function makePause(stage) {
+  const self = { sel: 0 };
+  const items = [
+    { label: "Resume", act: () => (scene = stage) },
+    { label: "Settings", act: () => go(makeSettings(self)) },
+    { label: "How to play", act: () => go(makeInfo(HELP, self)) },
+    { label: "Quit to tower map", act: () => { Save.write(); go(MapScene); } },
+  ];
+  Object.assign(self, {
+    enter() { say("Paused."); },
+    key(k) { if (k === "Escape") { scene = stage; return; } menuKeys(k, items, self); },
+    update() {},
+    draw() {
+      stage.draw(); hits = [];
+      ctx.fillStyle = "rgba(3,6,12,0.6)"; ctx.fillRect(0, 0, W, H);
+      panel(320, 130, 320, 270, C.panelSolid);
+      text("Paused", 480, 176, 30, C.ink, "center", 700);
+      menu(items, 340, 198, 280, 46, self, 19);
+    },
+  });
+  return self;
+}
+function makeSettings(back) {
+  const rows = [
+    { label: "Calm mode (no hearts, no sparks)", get: () => (settings.calm ? "On" : "Off"), act: () => (settings.calm = !settings.calm) },
+    { label: "Music volume", get: () => `${Math.round(settings.music * 10)}/10`, step: (d) => (settings.music = Math.max(0, Math.min(1, settings.music + d * 0.1))) },
+    { label: "Sound effects", get: () => `${Math.round(settings.sfx * 10)}/10`, step: (d) => (settings.sfx = Math.max(0, Math.min(1, settings.sfx + d * 0.1))) },
+    { label: "Mute everything (M)", get: () => (settings.muted ? "On" : "Off"), act: () => (settings.muted = !settings.muted) },
+    { label: "Reduce motion", get: () => (settings.reduceMotion ? "On" : "Off"), act: () => (settings.reduceMotion = !settings.reduceMotion) },
+    { label: "Restart game (erase progress)", get: () => "", act: () => go(makeConfirmRestart(this_)) },
+    { label: "Back", get: () => "", act: () => { Save.write(); go(back); } },
+  ];
+  const this_ = {
+    sel: 0,
+    enter() { say("Settings."); },
+    key(k) {
+      const r = rows[this.sel];
+      if (k === "ArrowDown") this.sel = (this.sel + 1) % rows.length;
+      if (k === "ArrowUp") this.sel = (this.sel + rows.length - 1) % rows.length;
+      if ((k === "ArrowLeft" || k === "ArrowRight") && r.step) { r.step(k === "ArrowLeft" ? -1 : 1); Sound.tick(); }
+      if ((k === "Enter" || k === " ") && r.act) { r.act(); Sound.tick(); }
+      if (k === "Escape") { go(back); return; }
+      if (scene === this) say(`${rows[this.sel].label} ${rows[this.sel].get()}`);
+    },
+    update() {},
+    draw() {
+      drawCover("bg_title"); ctx.fillStyle = "rgba(5,9,18,0.7)"; ctx.fillRect(0, 0, W, H);
+      panel(180, 40, 600, 476, C.panelSolid);
+      text("Settings", 210, 88, 30, C.ink, "left", 700);
+      rows.forEach((r, i) => {
+        const y = 110 + i * 50, on = i === this.sel;
+        button(r.label, 200, y, r.step ? 400 : 560, 40, on, () => { this.sel = i; if (r.act) r.act(); }, () => (this.sel = i), 18, "left");
+        if (r.step) {
+          button("−", 610, y, 40, 40, false, () => { this.sel = i; r.step(-1); }, null, 22);
+          text(r.get(), 690, y + 27, 18, C.soft, "center", 700);
+          button("+", 720, y, 40, 40, false, () => { this.sel = i; r.step(1); }, null, 22);
+        } else text(r.get(), 740, y + 27, 18, on ? C.focus : C.soft, "right", 700);
+      });
+      text("↑ ↓ choose   ← → adjust   Enter toggle   Esc back   (or use the mouse)", 480, 500, 14, C.soft, "center");
+    },
+  };
+  return this_;
+}
+
+/** Full restart: erases coins, stars, and hats (settings are kept). Asks first. */
+function makeConfirmRestart(back) {
+  const self = { sel: 1 };                            // Cancel is selected by default
+  const items = [
+    { label: "Erase everything", act: () => {
+        coins = 0;
+        progress.forEach((p) => (p.stars = [0, 0, 0]));
+        wardrobe.owned = []; wardrobe.wearing = null; Save.best = 0;
+        Save.write();
+        Sound.wrong(); say("Progress erased. Starting fresh.");
+        go(Title);
+      } },
+    { label: "Cancel", act: () => go(back) },
+  ];
+  Object.assign(self, {
+    enter() { say("Restart the game? This erases all Gavin coins, stars, and hats. Settings are kept. Cancel is selected."); },
+    key(k) {
+      if (k === "Escape") { go(back); return; }
+      if (k === "ArrowLeft" || k === "ArrowRight") { self.sel = 1 - self.sel; Sound.tick(); say(items[self.sel].label); }
+      menuKeys(k, items, self);
+    },
+    update() {},
+    draw() {
+      drawCover("bg_title"); ctx.fillStyle = "rgba(5,9,18,0.75)"; ctx.fillRect(0, 0, W, H);
+      panel(230, 140, 500, 260, C.panelSolid, C.wrong);
+      text("Restart the game?", 480, 192, 28, C.ink, "center", 700);
+      ctx.font = font(17); ctx.fillStyle = C.ink;
+      wrapRich(`This erases all ${coins} Gavin coins, every star, your endless best, and all ${wardrobe.owned.length} hat${wardrobe.owned.length === 1 ? "" : "s"}. Settings are kept. This can't be undone.`, 420)
+        .forEach((ln, i) => { ctx.textAlign = "center"; ctx.fillText(ln, 480, 228 + i * 24); ctx.textAlign = "left"; });
+      items.forEach((it, i) => button(it.label, 270 + i * 220, 320, 200, 44, self.sel === i,
+        () => { self.sel = i; it.act(); }, () => (self.sel = i), 18));
+    },
+  });
+  return self;
+}
+function makeInfo(content, back) {
+  return {
+    enter() { say(content.title + ". " + content.lines.join(" ")); },
+    key(k) { if (["Escape", "Enter", " "].includes(k)) go(back); },
+    update() {},
+    draw() {
+      drawCover("bg_title"); ctx.fillStyle = "rgba(5,9,18,0.75)"; ctx.fillRect(0, 0, W, H);
+      panel(90, 36, 780, 470, C.panelSolid);
+      text(content.title, 120, 84, 30, C.ink, "left", 700);
+      ctx.font = font(content.small ? 14 : 16); ctx.fillStyle = C.ink;
+      let y = 120;
+      for (const ln of content.lines) {
+        if (ln === "") { y += 9; continue; }
+        for (const w of wrapRich(ln, 720)) { ctx.fillText(w, 120, y); y += content.small ? 19 : 23; }
+      }
+      button("Back", 760, 462, 90, 34, true, () => go(back), null, 16);
+    },
+  };
+}
+const HELP = { title: "How to play", lines: [
+  "Climb the tower. Every checkpoint floor (marked Q1, Q2, Q3) opens a question, and four answer platforms float above it: A (triangle), B (circle), C (square), D (diamond).",
+  "Only the correct answer holds you up, and it's the only way to the next floor. A wrong platform crumbles, drops you back down, costs a heart, and explains the mistake. Then press Enter for an animated walkthrough of how to solve that exact problem. Answer all three, then reach the flag.",
+  "",
+  "Keyboard: ← → or A D move. Space, ↑ or W jump (hold for a higher jump). 1–4 hop onto answer A–D. H hops up to the nearest platform above. R reads the question aloud. Esc pauses.",
+  "Mouse: click menu items and buttons. Click an answer (in the question box or the platform) to hop onto it. Click a platform within reach to hop to it.",
+  "",
+  "Sparks patrol some ledges in later stages: touching one knocks you back. Gavin coins: 3 for a first-try answer, 2 for a second try, 1 after that, plus 1 for each coin on the climb.",
+  "Stuck? Press F (or click 50/50) to spend 5 Gavin coins and remove two wrong answers, once per question.",
+  "Endless climb (title screen or tower map): a tower that never ends. Every floor is a question from a random tower, getting harder as you go. A heart comes back every 5 floors; your best floor is saved.",
+  "Spend Gavin coins in the hat shop (title screen or tower map) to dress Bit up. Coins, stars, and hats are saved in this browser.",
+  "Calm mode (Settings) removes hearts and sparks. The towers and questions are randomly generated, so every climb is different.",
+] };
+const CREDITS = { title: "Resources used to create this game", small: true, lines: [
+  "• ECE 0201 lecture notes, Dr. Gavin Zhou, University of Pittsburgh (L5–L7, L15–L19, L22–L23): every concept, notation, and slide reference in the game.",
+  "",
+  "• In-class games from the lectures, used as inspiration: the L9 K-map vs. Quine-McCluskey race and L23 State Squeeze.",
+  "",
+  "• Claude (Anthropic): AI assistant used to write the game code, question generators, walkthroughs, and test scripts.",
+  "",
+  "• ComfyUI with Stable Diffusion XL base 1.0: backgrounds, the robot Bit, and item art.",
+  "",
+  "• ComfyUI with ACE-Step 1.5 XL Turbo: background music.",
+  "",
+  "• Photo of Dr. Gavin Zhou: the Gavin coins.",
+  "",
+  "• Python with Pillow and NumPy: image processing (background removal, pixel-art coins).",
+  "",
+  "• Python, Node.js, and Playwright: answer verification and automated play-testing.",
+  "",
+  "• Web browser APIs (Canvas, Web Audio, Web Speech): graphics, sound, and read-aloud.",
+] };
+
+/* ======================= main loop ======================= */
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(1 / 30, (now - last) / 1000);
+  last = now;
+  for (const k of pressedQueue) {
+    if (k === "m" || k === "M") { settings.muted = !settings.muted; continue; }
+    scene.key && scene.key(k);
+  }
+  pressedQueue = [];
+  scene.update && scene.update(dt);
+  Sound.update();
+  hits = [];
+  ctx.clearRect(0, 0, W, H);
+  scene.draw();
+  requestAnimationFrame(frame);
+}
+Save.load();
+go(Title);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

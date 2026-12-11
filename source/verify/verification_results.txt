@@ -1,0 +1,22 @@
+cost rule matches L5 slide 21 (11), L6 slide 21 (26, 21), L6 slide 24 (17)
+
+type                 checked  failed
+counter                  250       0
+ff_char_JK               125       0
+ff_char_T                375       0
+full_adder               250       0
+kmap_cost                250       0
+kmap_sop                 750       0
+kmap_sop_dc              500       0
+latch_vs_ff_ff           249       0
+latch_vs_ff_latch        251       0
+minimize                 500       0
+output_Mealy             251       0
+output_Moore             249       0
+overflow                 500       0
+range                    250       0
+rca                      250       0
+shift_register           250       0
+signed_to_dec            250       0
+state_seq                500       0
+TOTAL 6000 questions, 0 failures

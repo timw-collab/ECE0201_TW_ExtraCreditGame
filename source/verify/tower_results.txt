@@ -1,0 +1,1 @@
+jumps tested: 900, impossible: 0, needed a retry (moving platform timing): 0, shortcuts past a question: 0
