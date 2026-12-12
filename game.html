@@ -1180,7 +1180,7 @@ const font = (px, weight = 400) => `${weight} ${px}px ${UI}`;
 
 const reduceMotionQuery = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)");
 const settings = {              // saved locally (see Save below); the game makes no network calls
-  calm: false, music: 0.5, sfx: 0.7, muted: false,
+  calm: false, music: 0.5, sfx: 0.7, muted: false, endlessTimer: true,
   reduceMotion: !!(reduceMotionQuery && reduceMotionQuery.matches),
 };
 
@@ -1225,7 +1225,7 @@ const Save = {
     try {
       localStorage.setItem(SAVE_KEY, JSON.stringify({ coins, stars: progress.map((p) => p.stars),
         owned: wardrobe.owned, wearing: wardrobe.wearing, best: Save.best,
-        settings: { calm: settings.calm, music: settings.music, sfx: settings.sfx, muted: settings.muted, reduceMotion: settings.reduceMotion } }));
+        settings: { calm: settings.calm, music: settings.music, sfx: settings.sfx, muted: settings.muted, reduceMotion: settings.reduceMotion, endlessTimer: settings.endlessTimer } }));
     } catch (e) {}
   },
 };
@@ -1587,7 +1587,7 @@ const JUMP_H = (JUMP_V * JUMP_V) / (2 * G);      // ~152 px max jump height
 const WALL_L = 44, WALL_R = W - 44;
 const ANS_X = [262, 392, 522, 652], ANS_W = 104;
 const GATE_SCREEN_Y = 470;
-const FIFTY_COST = 5;                              // Gavin coins for a 50/50                         // where a question floor sits on screen
+const FIFTY_COST = 5;                              // Gavin coins for a 50/50
 const STEP_MIN = 92, STEP_MAX = 106;               // vertical gap between climb platforms
 
 /** Build a tower for one stage. y grows downward; the tower rises into negative y. */
@@ -1643,6 +1643,13 @@ function makeTower(rng, si, wi) {
 // Endless climb: floor k's world is random (never the same twice in a row) and
 // difficulty ramps: floors 1-3 use stage-1 questions, 4-8 stage 2, then stage 3.
 const ENDLESS_FIFTY_FREE = 0;
+// Endless timer: each floor gets a countdown once its question opens. Harder question
+// stages get more time; the time shrinks 1 s per floor climbed, down to 60% of the base.
+// Running out costs a heart and restarts the clock on the same question.
+// Off in calm mode, and can be turned off in Settings (WCAG 2.2.1, timing adjustable).
+const ENDLESS_TIME = [45, 60, 75];                 // seconds, by question stage (si = 0, 1, 2)
+const ENDLESS_TIME_MIN = 0.6;
+function floorTime(si, k) { return Math.round(Math.max(ENDLESS_TIME[si] * ENDLESS_TIME_MIN, ENDLESS_TIME[si] - k)); }
 function endlessPlan(k, prevWi, rng) {
   const si = k < 3 ? 0 : k < 8 ? 1 : 2;
   let wi = rng.int(0, 3);
@@ -1675,7 +1682,8 @@ function makeStage(wi, si, opts = {}) {
     wi, si, world: L.WORLDS[wi], tower, questions, endless, usedFifty: false,
     qk: 0,                  // index of the next unsolved question
     active: false,          // question panel open (Bit reached the checkpoint floor)
-    hearts: 3, mistakes: 0, earned: 0, tries: 0,
+    hearts: 3, mistakes: 0, earned: 0, tries: 0, timeLeft: 0, timeouts: 0,
+    get timed() { return endless && settings.endlessTimer && !settings.calm; },
     p: null, walkTo: null, camY: 0, t: 0, phase: "play", fb: null, pendingWrong: null, shake: 0, hint: "",
     enter() {
       if (endless) { grow(); this.setTheme(); }
@@ -1707,6 +1715,14 @@ function makeStage(wi, si, opts = {}) {
       Sound.coin();
       say(`50/50 used. Removed ${drop.map((a) => L.LETTERS[a.i]).join(" and ")}.`);
     },
+    timeUp() {
+      this.timeouts++; this.hearts--;
+      Sound.wrong(); this.shake = settings.reduceMotion ? 0 : 0.25;
+      if (this.hearts <= 0) { go(makeEndlessResults(this)); return; }
+      this.timeLeft = floorTime(this.si, this.qk);
+      this.hint = `Time's up! −1 heart. The clock restarts: ${Math.ceil(this.timeLeft)} s.`;
+      say(this.hint);
+    },
     get q() { return this.questions[this.qk]; },
     // ---------- input ----------
     key(k) {
@@ -1729,7 +1745,8 @@ function makeStage(wi, si, opts = {}) {
     readAloud() {
       if (this.active) {
         const q = this.q;
-        speak(q.prompt.join(" ") + ". " + q.options.map((o, i) => `${L.LETTERS[i]}: ${o.text}`).join(". "));
+        speak(q.prompt.join(" ") + ". " + q.options.map((o, i) => `${L.LETTERS[i]}: ${o.text}`).join(". ")
+          + (this.timed ? `. ${Math.ceil(this.timeLeft)} seconds left.` : ""));
       } else speak(endless ? `Climb to floor ${this.qk + 1}.` : `Climb to question ${this.qk + 1} of ${L.QUESTIONS_PER_STAGE}.`);
     },
     // ---------- assisted hops (mouse clicks, keys 1-4, H) ----------
@@ -1784,6 +1801,14 @@ function makeStage(wi, si, opts = {}) {
       }
       this.updateCamera(dt);
       if (this.phase === "feedback" || this.phase === "settle") return;
+      if (this.timed && this.active && this.phase === "play") {
+        const before = Math.ceil(this.timeLeft);
+        this.timeLeft -= dt;
+        const now = Math.ceil(this.timeLeft);
+        if (now < before && now <= 5 && now > 0) Sound.tick();
+        if (before > 10 && now <= 10) say("10 seconds left.");
+        if (this.timeLeft <= 0) { this.timeUp(); return; }
+      }
       if (p.hop) { this.updateHop(dt); return; }
 
       // horizontal: accelerate toward the held direction
@@ -1874,7 +1899,8 @@ function makeStage(wi, si, opts = {}) {
       // reaching a checkpoint floor opens its question
       if (pl.gate === this.qk && !this.active) {
         this.active = true; this.tries = 0; this.hint = "";
-        say(`Question ${this.qk + 1}. Press R to hear it.`);
+        if (this.timed) this.timeLeft = floorTime(this.si, this.qk);
+        say(`Question ${this.qk + 1}.${this.timed ? ` You have ${Math.ceil(this.timeLeft)} seconds.` : ""} Press R to hear it.`);
       }
 
     },
@@ -2082,6 +2108,12 @@ function drawHud(S) {
   if (S.endless) {
     text(`Endless: ${S.world.name}`, 22, 29, 16, C.world[S.wi], "left", 700);
     text(`Floor ${S.qk}   Best ${Save.best}`, 250, 29, 15, C.soft);
+    if (S.timed) {
+      if (S.active) {
+        const t = Math.max(0, Math.ceil(S.timeLeft)), low = t <= 10;
+        text(low ? `⏱ ${t} s left!` : `⏱ ${t} s`, 400, 29, 16, low ? C.wrong : C.ink, "left", 700);
+      } else text(`⏱ ${floorTime(S.si, S.qk)} s`, 400, 29, 15, C.soft);
+    }
   } else {
     text(`${S.world.name}, stage ${S.si + 1}`, 22, 29, 16, C.world[S.wi], "left", 700);
     const done = Math.min(S.qk, L.QUESTIONS_PER_STAGE);
@@ -2419,7 +2451,7 @@ function makeEndlessResults(S) {
       text("Endless climb over", 260, 144, 32, C.ink, "left", 700);
       text(`Floor ${floors}`, 260, 210, 46, newBest ? C.focus : C.ink, "left", 700);
       text(newBest ? "★ New best!" : `Best: floor ${Save.best}`, 260, 244, 18, newBest ? C.focus : C.soft, "left", 700);
-      text(`${S.mistakes} wrong landing${S.mistakes === 1 ? "" : "s"}    +${S.earned} Gavin coins`, 260, 274, 16, C.ink);
+      text(`${S.mistakes} wrong landing${S.mistakes === 1 ? "" : "s"}${S.timeouts ? `    ${S.timeouts} time-out${S.timeouts === 1 ? "" : "s"}` : ""}    +${S.earned} Gavin coins`, 260, 274, 16, C.ink);
       menu(items, 252, 304, 320, 46, this, 19);
     },
   };
@@ -2565,6 +2597,7 @@ function makePause(stage) {
 function makeSettings(back) {
   const rows = [
     { label: "Calm mode (no hearts, no sparks)", get: () => (settings.calm ? "On" : "Off"), act: () => (settings.calm = !settings.calm) },
+    { label: "Endless timer (off in calm mode)", get: () => (settings.endlessTimer ? "On" : "Off"), act: () => (settings.endlessTimer = !settings.endlessTimer) },
     { label: "Music volume", get: () => `${Math.round(settings.music * 10)}/10`, step: (d) => (settings.music = Math.max(0, Math.min(1, settings.music + d * 0.1))) },
     { label: "Sound effects", get: () => `${Math.round(settings.sfx * 10)}/10`, step: (d) => (settings.sfx = Math.max(0, Math.min(1, settings.sfx + d * 0.1))) },
     { label: "Mute everything (M)", get: () => (settings.muted ? "On" : "Off"), act: () => (settings.muted = !settings.muted) },
@@ -2590,7 +2623,7 @@ function makeSettings(back) {
       panel(180, 40, 600, 476, C.panelSolid);
       text("Settings", 210, 88, 30, C.ink, "left", 700);
       rows.forEach((r, i) => {
-        const y = 110 + i * 50, on = i === this.sel;
+        const y = 106 + i * 46, on = i === this.sel;
         button(r.label, 200, y, r.step ? 400 : 560, 40, on, () => { this.sel = i; if (r.act) r.act(); }, () => (this.sel = i), 18, "left");
         if (r.step) {
           button("−", 610, y, 40, 40, false, () => { this.sel = i; r.step(-1); }, null, 22);
@@ -2667,7 +2700,7 @@ const HELP = { title: "How to play", lines: [
   "",
   "Sparks patrol some ledges in later stages: touching one knocks you back. Gavin coins: 3 for a first-try answer, 2 for a second try, 1 after that, plus 1 for each coin on the climb.",
   "Stuck? Press F (or click 50/50) to spend 5 Gavin coins and remove two wrong answers, once per question.",
-  "Endless climb (title screen or tower map): a tower that never ends. Every floor is a question from a random tower, getting harder as you go. A heart comes back every 5 floors; your best floor is saved.",
+  "Endless climb (title screen or tower map): a tower that never ends. Every floor is a question from a random tower, getting harder as you go. A heart comes back every 5 floors; your best floor is saved. Each floor has a countdown once its question opens; running out costs a heart (turn it off in Settings).",
   "Spend Gavin coins in the hat shop (title screen or tower map) to dress Bit up. Coins, stars, and hats are saved in this browser.",
   "Calm mode (Settings) removes hearts and sparks. The towers and questions are randomly generated, so every climb is different.",
 ] };
